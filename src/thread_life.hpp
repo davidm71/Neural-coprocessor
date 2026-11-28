@@ -77,6 +77,14 @@ inline void stop_done(state &s, bool ok)
 
 // The pairing check the tests use: in a quiet moment (no use / stop in
 // flight) the state and the slot agree.
+// LR111: WHO STOPS. The thread itself never runs its own stop - it cannot
+// join itself, the stop's tail resets state it still uses, and if the owner's
+// stop is already joining it, taking the owner's stop mutex would deadlock
+// both. Checked before any lock: on the thread, the caller only ASKS (sets the
+// stop flag and reports a failure); the owner stops it afterwards.
+enum class stopper : unsigned char { owner = 0, self = 1 };
+inline stopper who_stops(bool on_the_thread) { return on_the_thread ? stopper::self : stopper::owner; }
+
 inline bool consistent(state s, bool has_thread)
 {
     if (s == state::running) return has_thread;

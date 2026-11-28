@@ -17,7 +17,14 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 # Source list follows the closed manifest (P0_RECORD.md, section 01):
 # T2 adds diag/adapter, T3 adds worker/gpu1_context. runtime_probe lands
 # with its own task; assets/ is deployed by hand and never compiled.
+# LR117: the add-on's Windows version information (Explorer: hover / Properties >
+# Details), from src/version.h.
+if(WIN32)
+    enable_language(RC)
+    set(MGPU_RC_SOURCES src/mgpu_bridge.rc)
+endif()
 add_library(mgpu_bridge SHARED
+    ${MGPU_RC_SOURCES}
     src/dllmain.cpp
     src/diag.cpp
     src/adapter.cpp
@@ -73,6 +80,9 @@ add_library(mgpu_bridge SHARED
     # TC1: temporal stabilisation of the NR output, OFF unless TemporalStab=1/2.
     # Holds no gpu1_context type.
     src/tstab.cpp
+    # NE1: neural rendering on 1 of every N frames (NrInterval, 1 = every frame).
+    # Holds no gpu1_context type.
+    src/nrreuse.cpp
     # CP1: CPU cost of the per-frame paths, OFF unless CpuProfile=1.
     src/cpuprof.cpp
     # HK1: hotkeys by polling (no RegisterHotKey), rebindable in the panel.
@@ -216,18 +226,39 @@ target_link_libraries(mgpu_bridge PRIVATE
 # trip as a logic error and teaches less - keep the first-try bar low.
 target_compile_options(mgpu_bridge PRIVATE /W3)
 
-# IN1: the installer, AtomicMGPU-Setup.exe - a small Windows app shipped in the
-# release folder beside the add-on (it copies the files from its own folder
-# into a game's folder). Static runtime, so it needs no Visual C++ redist; its
-# own manifest (common controls 6, DPI aware, no elevation) is in setup.rc.
+# IN1: Optional installer component.
+# Automatically skipped when private installer sources are absent.
 enable_language(RC)
-add_executable(atomic_mgpu_setup WIN32 installer/setup.cpp installer/setup.rc)
-set_target_properties(atomic_mgpu_setup PROPERTIES
-    OUTPUT_NAME "AtomicMGPU-Setup"
-    MSVC_RUNTIME_LIBRARY "MultiThreaded")
-target_compile_definitions(atomic_mgpu_setup PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
-target_link_options(atomic_mgpu_setup PRIVATE /MANIFEST:NO)
-target_link_libraries(atomic_mgpu_setup PRIVATE comctl32 comdlg32 shell32 dxgi version ole32 advapi32 gdi32)
+
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/installer/setup.cpp"
+   AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/installer/setup.rc"
+   AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/installer/explorer_reg.hpp")
+
+    add_executable(atomic_mgpu_setup WIN32
+        installer/setup.cpp
+        installer/setup.rc
+    )
+
+    set_target_properties(atomic_mgpu_setup PROPERTIES
+        OUTPUT_NAME "AtomicMGPU-Setup"
+        MSVC_RUNTIME_LIBRARY "MultiThreaded")
+
+    target_compile_definitions(atomic_mgpu_setup PRIVATE
+        UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+
+    target_link_options(atomic_mgpu_setup PRIVATE /MANIFEST:NO)
+
+    target_link_libraries(atomic_mgpu_setup PRIVATE
+        comctl32 comdlg32 shell32 shlwapi dxgi
+        version ole32 advapi32 gdi32)
+
+    target_include_directories(atomic_mgpu_setup PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/installer")
+
+    message(STATUS "Atomic MGPU installer: enabled")
+else()
+    message(STATUS "Atomic MGPU installer: skipped (sources not present)")
+endif()
 
 option(MGPU_BUILD_TESTS "Build CPU-only adapter policy tests" OFF)
 if(MGPU_BUILD_TESTS)
@@ -279,6 +310,28 @@ if(MGPU_BUILD_TESTS)
     add_executable(mgpu_replay_rules_test tests/replay_rules_test.cpp)
     target_include_directories(mgpu_replay_rules_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
     add_test(NAME mgpu_replay_rules_test COMMAND mgpu_replay_rules_test)
+    # NE1: which frames are neural-rendered and which reuse the last one.
+    add_executable(mgpu_nr_interval_test tests/nr_interval_test.cpp)
+    target_include_directories(mgpu_nr_interval_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    add_test(NAME mgpu_nr_interval_test COMMAND mgpu_nr_interval_test)
+    # LR111: the motion-vector extractor's submit sequence under fault injection.
+    add_executable(mgpu_mvec_sync_test tests/mvec_sync_test.cpp)
+    target_include_directories(mgpu_mvec_sync_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    add_test(NAME mgpu_mvec_sync_test COMMAND mgpu_mvec_sync_test)
+    # LR112: the foveated rectangle (all FovNR modes, the screen-area slider).
+    add_executable(mgpu_fov_region_test tests/fov_region_test.cpp)
+    target_include_directories(mgpu_fov_region_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    add_test(NAME mgpu_fov_region_test COMMAND mgpu_fov_region_test)
+    # LR117: version.h's tag, numbers and file version agree.
+    add_executable(mgpu_version_test tests/version_test.cpp)
+    target_include_directories(mgpu_version_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    add_test(NAME mgpu_version_test COMMAND mgpu_version_test)
+    # LR118: Optional installer registry test.
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/installer/explorer_reg.hpp"
+   AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/explorer_reg_test.cpp")
+   add_executable(mgpu_explorer_reg_test tests/explorer_reg_test.cpp)
+    add_test(NAME mgpu_explorer_reg_test COMMAND mgpu_explorer_reg_test)
+endif()
     set_tests_properties(mgpu_thread_life_test PROPERTIES TIMEOUT 60)   # a deadlock fails, never stalls
     # SF2: the real teardown drain on a real D3D12 device (WARP). Windows only.
     if(WIN32)
@@ -286,5 +339,11 @@ if(MGPU_BUILD_TESTS)
         target_include_directories(mgpu_d3d12_drain_itest PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
         target_link_libraries(mgpu_d3d12_drain_itest PRIVATE d3d12 dxgi)
         add_test(NAME mgpu_d3d12_drain_itest COMMAND mgpu_d3d12_drain_itest)
+        # LR111: the same submit sequence on a real WARP device (stall, failures, removal).
+        add_executable(mgpu_mvec_sync_itest tests/mvec_sync_itest.cpp)
+        target_include_directories(mgpu_mvec_sync_itest PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+        target_link_libraries(mgpu_mvec_sync_itest PRIVATE d3d12 dxgi)
+        add_test(NAME mgpu_mvec_sync_itest COMMAND mgpu_mvec_sync_itest)
+        set_tests_properties(mgpu_mvec_sync_itest PROPERTIES TIMEOUT 120)   # a blocking wait fails, never stalls
     endif()
 endif()

@@ -586,7 +586,24 @@ inline int pg2_pick(const pg2_cand *c, int n)
 enum class pg2_why : int
 {
     taken = 0, no_return = 1, unwind_none = 2, unwind_disagrees = 3, regs_changed = 4, call_unverified = 5,
+    bytes_unseen = 6, bytes_unchanged = 7,   // LR111: no proof a hook was being rewritten
 };
+// LR111: the CAUSE. PG2 exists for one fault: a tool rewriting Present's first
+// bytes while the game's thread runs them (Cyberpunk, LR102). The same fault
+// address is also what a genuine bug looks like - the game calling Present
+// with a freed swapchain faults in those bytes too, and stepping over that
+// only hides it. So the first 32 bytes are read on the game's presenting
+// thread every frame, just before Present (ReShade's present event), and at
+// the fault they must DIFFER from that reading: proof the code changed during
+// this very call. Same bytes -> an ordinary fault; never read -> unknown.
+// Both are left to crash and be logged (CR1), exactly as without PG2.
+enum class pg2_bytes : int { unseen = 0, changed = 1, unchanged = 2 };
+inline pg2_bytes pg2_compare(bool have_before, const unsigned char *before, const unsigned char *now, unsigned n)
+{
+    if (!have_before) return pg2_bytes::unseen;
+    for (unsigned i = 0; i < n; ++i) if (before[i] != now[i]) return pg2_bytes::changed;
+    return pg2_bytes::unchanged;
+}
 struct pg2_facts
 {
     int scan_index = -1;          // pg2_pick
@@ -595,6 +612,7 @@ struct pg2_facts
     bool regs_same = false;       // every register it restored from the stack == the current value
     bool call_verified = false;   // direct / [rip+x] call whose target is that Present
     bool call_names_present = false;   // call [reg+0x40] / [reg+0xB0]
+    pg2_bytes bytes = pg2_bytes::unseen;   // LR111: Present's first bytes vs this frame's reading
 };
 inline pg2_why pg2_decide(const pg2_facts &f)
 {
@@ -603,6 +621,8 @@ inline pg2_why pg2_decide(const pg2_facts &f)
     if (!f.unwind_agrees) return pg2_why::unwind_disagrees;
     if (!f.regs_same) return pg2_why::regs_changed;
     if (!f.call_verified && !f.call_names_present) return pg2_why::call_unverified;
+    if (f.bytes == pg2_bytes::unseen) return pg2_why::bytes_unseen;         // LR111
+    if (f.bytes == pg2_bytes::unchanged) return pg2_why::bytes_unchanged;   // LR111
     return pg2_why::taken;
 }
 inline const char *pg2_text(pg2_why w)
@@ -615,6 +635,8 @@ inline const char *pg2_text(pg2_why w)
     case pg2_why::unwind_disagrees: return "the unwind data and the stack scan disagree on the return (the half-written bytes moved rsp)";
     case pg2_why::regs_changed:     return "a callee-saved register no longer matches the value the prologue saved";
     case pg2_why::call_unverified:  return "the call before the return does not prove it called Present (call rax / CFG dispatch / another form)";
+    case pg2_why::bytes_unseen:     return "Present's first bytes were not read this frame, so nothing proves a hook was being rewritten";
+    case pg2_why::bytes_unchanged:  return "Present's first bytes are the same as just before this call - not a hook being rewritten, an ordinary fault (left to crash and be logged)";
     }
     return "?";
 }

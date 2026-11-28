@@ -1553,6 +1553,9 @@ namespace
                 mgpu::gpu1::stream_poll();
                 if (!mgpu::gpu1::stream_present_gate(4))
                     continue;
+                // NE2 (LR110): even delivery with NrInterval 2 / 3 - a reused
+                // frame waits to match the neural frames (both paths below).
+                mgpu::gpu1::stream_pace_hold();
 
                 // FG2: with frame generation on, the present thread shows the
                 // in-between and real frames; this thread goes back to NR.

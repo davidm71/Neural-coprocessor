@@ -451,6 +451,61 @@ std::atomic<int>      g_pg2_mode{1};                // PG2: PresentGuardGame - 1
 std::atomic<bool>     g_pg_cet{false};              // the process runs with hardware shadow stacks: PG1 off
 sg::rate_window<5>    g_pg_rate;
 std::atomic<uintptr_t> g_pg_slot[2];                // dxgi's vtable slots for Present / Present1 (hookprobe)
+// LR111: Present's / Present1's first 32 bytes as read on the game's presenting
+// thread just before each Present (sg::pg2_compare). A sequence lock: the
+// reader (the fault handler) takes a copy only when seq was even and unchanged
+// around it. Usually the faulting thread IS the writer - then it is exact.
+struct pg_bytes_snap
+{
+    std::atomic<uint32_t> seq{0};
+    std::atomic<uint64_t> fn{0};
+    std::atomic<uint64_t> w[4];
+};
+pg_bytes_snap g_pg_bytes[2];
+
+// LR111: read Present's first bytes before this frame's Present (game thread).
+void pg_read_bytes()
+{
+    for (int i = 0; i < 2; ++i)
+    {
+        const uintptr_t slot = g_pg_slot[i].load(std::memory_order_acquire);
+        uintptr_t fn = 0;
+        uint64_t w[4] = {};
+        if (slot == 0 || !read_mem((const void *)slot, &fn, sizeof fn) || fn == 0 ||
+            !read_mem((const void *)fn, w, sizeof w))
+            fn = 0;
+        pg_bytes_snap &b = g_pg_bytes[i];
+        const uint32_t s0 = b.seq.load(std::memory_order_relaxed);
+        b.seq.store(s0 + 1u, std::memory_order_relaxed);   // odd: writing
+        std::atomic_thread_fence(std::memory_order_release);
+        b.fn.store((uint64_t)fn, std::memory_order_relaxed);
+        for (int k = 0; k < 4; ++k) b.w[k].store(w[k], std::memory_order_relaxed);
+        b.seq.store(s0 + 2u, std::memory_order_release);   // even: done
+    }
+}
+// LR111: the reading for the Present that starts at f_start, if a consistent one exists.
+bool pg_bytes_before(uint64_t f_start, unsigned char out[32])
+{
+    for (int i = 0; i < 2; ++i)
+    {
+        pg_bytes_snap &b = g_pg_bytes[i];
+        for (int tries = 0; tries < 3; ++tries)
+        {
+            const uint32_t s0 = b.seq.load(std::memory_order_acquire);
+            if (s0 & 1u) continue;
+            const uint64_t fn = b.fn.load(std::memory_order_relaxed);
+            uint64_t w[4];
+            for (int k = 0; k < 4; ++k) w[k] = b.w[k].load(std::memory_order_relaxed);
+            std::atomic_thread_fence(std::memory_order_acquire);
+            if (b.seq.load(std::memory_order_relaxed) != s0) continue;
+            if (fn == 0 || fn != f_start) break;
+            memcpy(out, w, 32);
+            return true;
+        }
+    }
+    return false;
+}
+
 thread_local CONTEXT *t_pg_ctx = nullptr;           // set only while guarded_present is inside Present
 thread_local volatile LONG t_pg_hit = 0;            // the handler resumed guarded_present at its snapshot
 std::atomic<long>     g_so_attempts{0}, g_so_declined{0}, g_so_resumed{0}, g_so_failed{0};
@@ -912,8 +967,14 @@ bool pg_try(PEXCEPTION_POINTERS ep)
 //    the stack equals the thread's current value;
 //  - the CALL before the return provably targets that Present (direct call or
 //    a [rip+x] pointer holding it) or goes through Present's vtable slot.
+//  - LR111, the CAUSE: Present's first 32 bytes differ from the reading taken
+//    on the game's presenting thread just before this frame's Present
+//    (pg_read_bytes, in note_present). Same bytes = not a hook being rewritten
+//    but an ordinary fault - e.g. the game calling Present on a freed swapchain
+//    - and that is never stepped over: it crashes and is logged (CR1).
 // What remains assumed - a register the prologue had not saved yet was not
-// changed by the half-written bytes - cannot be checked from here, so:
+// changed by the half-written bytes, and nothing they executed before the
+// fault wrote to memory - cannot be checked from here, so:
 //
 // ON BY DEFAULT since LR105 (PresentGuardGame=1): it acts only at a moment the
 // game would otherwise close, so for a user who never edits mgpu.ini it can
@@ -949,6 +1010,14 @@ bool pg2_try(PEXCEPTION_POINTERS ep)
     if (VirtualQuery((LPCVOID)(uintptr_t)f_start, &fm, sizeof fm) != sizeof fm || fm.Type != MEM_IMAGE) return false;
     const uint64_t f_mod = (uint64_t)(uintptr_t)fm.AllocationBase;
     const bool enabled = g_pg2_mode.load(std::memory_order_relaxed) == 1;
+    // LR111: the cause - did Present's first bytes change during this call?
+    sg::pg2_bytes bytes_ev = sg::pg2_bytes::unseen;
+    {
+        unsigned char before[32] = {}, now_b[32] = {};
+        const bool have = pg_bytes_before(f_start, before);
+        if (read_mem((const void *)(uintptr_t)f_start, now_b, sizeof now_b))
+            bytes_ev = sg::pg2_compare(have, before, now_b, 32);
+    }
 
     so_rec r{};
     r.variant = 3; r.pg_where = 1; r.hp_slot = -1; r.pg2_on = enabled;
@@ -967,6 +1036,7 @@ bool pg2_try(PEXCEPTION_POINTERS ep)
     const NT_TIB *tib = (const NT_TIB *)NtCurrentTeb();
     const uint64_t lo = (uint64_t)(uintptr_t)tib->StackLimit, hi = (uint64_t)(uintptr_t)tib->StackBase;
     sg::pg2_facts f{};
+    f.bytes = bytes_ev;   // LR111
 
     // 1. the scan
     sg::pg2_cand cand[sg::PG2_SLOTS];
@@ -1831,6 +1901,7 @@ void note_present(int source, long hr)
 {
     g_pres[source & 1].fetch_add(1, std::memory_order_relaxed);
     if (source == 0) t_present_ms = GetTickCount64();   // SO4: this thread is presenting (ReShade's event, before Present)
+    if (source == 0 && g_pg_mode.load(std::memory_order_relaxed) != 0) pg_read_bytes();   // LR111: PG2's cause check
     if (!g_hp.any()) return;                            // nothing being judged: two loads and a TLS write per frame
     g_hp.note_present((uint32_t)GetCurrentThreadId(), hr, GetTickCount64(), kHpWindowMs);
 }

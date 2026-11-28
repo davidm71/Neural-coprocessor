@@ -45,6 +45,7 @@
 #include "gpu1_context.hpp"
 #include "gpu_safety_d3d12.hpp"   // LR100: the bounded drain with the event-retention rule
 #include "replay_rules.hpp"   // LR106: a replay benchmark waits for the overlay to close
+#include "nrreuse.hpp"        // LR108: NrInterval in the settings line and per sweep step
 #include "replay.hpp"
 
 #if defined(_MSC_VER)
@@ -1268,9 +1269,10 @@ bm_snap bm_snapshot(char *settings, unsigned n)
         else if (mgpu::gpu1::ui_tf_cap_on()) snprintf(lim, sizeof lim, "Limiter %d fps", mgpu::gpu1::ui_tf_cap());
         else snprintf(lim, sizeof lim, "Limiter off%s", mgpu::gpu1::ui_tf_on() ? ", target frame rate on" : "");
         snprintf(settings, n,
-                 "FrameGen=%d (%s)%s | %s | Neural=%s Passes=%u Intensity=%.2f ColorStrength=%.2f | %s%s | %s%s",
+                 "FrameGen=%d (%s)%s | %s | Neural=%s Passes=%u Intensity=%.2f ColorStrength=%.2f NrInterval=%d NrPaceHold=%d | %s%s | %s%s",
                  fg, fg_name(fg), mult, lim,
-                 st.neural ? "on" : "off", st.passes, st.intensity[0], mgpu::gpu1::ui_color_strength(), res,
+                 st.neural ? "on" : "off", st.passes, st.intensity[0], mgpu::gpu1::ui_color_strength(),
+                 mgpu::nrreuse::interval(), mgpu::nrreuse::hold() ? 1 : 0, res,
                  mgpu::gpu1::ui_dr_on() ? " (dynamic)" : "",
                  mgpu::gpu1::ui_present_vsync() ? "bridge vsync on" : "bridge vsync off", fw);
     }
@@ -1691,7 +1693,8 @@ void bench_write(bm_job &j)
 struct sw_step { int round = 0; bm_stats r; bool flagged = false; char why[64] = {}; };
 // NB2: nr - 0 = the sweep-wide rule (BenchSweepNR / BenchSweepNRStart), 1 = hold
 // at nr_pct, 2 = dynamic with NR time budget `budget` ms (0 = no budget).
-struct sw_cfg { int gen = 4, cap = 40, mult = 2; int nr = 0, nr_pct = 0, budget = 0; char name[32] = {}; bm_series acc;
+// LR108: ne - NrInterval for this step (1-3), 0 = leave it as set.
+struct sw_cfg { int gen = 4, cap = 40, mult = 2; int nr = 0, nr_pct = 0, budget = 0; int ne = 0, nh = -1; char name[40] = {}; bm_series acc;
                 std::vector<sw_step> steps; };
 std::vector<sw_cfg> g_sw_cfg;              // worker thread
 std::vector<std::string> g_sw_lines;       // worker thread: one line per step
@@ -1718,6 +1721,8 @@ setting S_SW_NR     { "BenchSweepNR",       0, 0, 90,  {-1} };   // BM5: hold ne
 setting S_SW_NRSTART{ "BenchSweepNRStart", -1, -1, 90, {-1} };
 int g_sw_nr0 = 0;   // the scale when the sweep began (%), for BenchSweepNRStart=-1
 int g_sw_nrstart = 0;   // the common start in force for this sweep (%), 0 = none
+int g_sw_ne0 = 0;       // LR108: NrInterval when the sweep began (restored at the end), 0 = none
+int g_sw_nh0 = -1;      // LR109: NrPaceHold when the sweep began (restored at the end), -1 = none
 const char *SW_DEFAULT = "amd:40x4,amd:50x3,nv:40x4,nv:50x3";
 
 // BM5: "BenchSweep=" pasted into the value (BenchSweep=BenchSweep=amd:...) is dropped.
@@ -1760,6 +1765,20 @@ bool sw_parse(const char *list, std::vector<sw_cfg> &out, char *bad, size_t bn)
             else ok = false;
         }
         if (ok) ok = cap >= 20 && cap <= 240 && mult >= 2 && mult <= (c.gen == 3 ? 4 : 6);
+        // LR108: optional /1, /2 or /3 - NrInterval for this step (nv:40x4/2).
+        // Cut off before the @ option is read, so @dyn/2 and @60/3 both work.
+        // LR109: /2n or /3n - the same without the reused-frame hold (NE2), for A/B.
+        if (ok)
+        {
+            char *sl = strchr(tok, '/');
+            if (sl != nullptr)
+            {
+                const bool nohold = sl[1] >= '2' && sl[1] <= '3' && sl[2] == 'n' && sl[3] == 0;
+                const int v = (sl[1] >= '1' && sl[1] <= '3' && (sl[2] == 0 || nohold)) ? sl[1] - '0' : 0;
+                if (v == 0) ok = false;
+                else { c.ne = v; c.nh = nohold ? 0 : 1; *sl = 0; }
+            }
+        }
         // NB2: optional neural resolution per configuration: @60 holds 60%,
         // @dyn runs dynamic resolution, @b8 dynamic with an 8 ms NR budget.
         if (ok)
@@ -1785,7 +1804,9 @@ bool sw_parse(const char *list, std::vector<sw_cfg> &out, char *bad, size_t bn)
         if (c.nr == 1) snprintf(nrs, sizeof nrs, " @%d%%", c.nr_pct);
         else if (c.nr == 2 && c.budget > 0) snprintf(nrs, sizeof nrs, " b%dms", c.budget);
         else if (c.nr == 2) snprintf(nrs, sizeof nrs, " dyn");
-        snprintf(c.name, sizeof c.name, "%s %dx%d%s", c.gen == 3 ? "AMD" : "NVIDIA", cap, mult, nrs);
+        char nes[16] = "";   // LR108
+        if (c.ne > 0) snprintf(nes, sizeof nes, " NR1/%d%s", c.ne, c.nh == 0 ? " nohold" : "");
+        snprintf(c.name, sizeof c.name, "%s %dx%d%s%s", c.gen == 3 ? "AMD" : "NVIDIA", cap, mult, nrs, nes);
         out.push_back(c);
     }
     return !out.empty();
@@ -1798,7 +1819,9 @@ void sw_label(const sw_cfg &c)
     if (c.nr == 1) snprintf(nrs, sizeof nrs, " @%d%%", c.nr_pct);
     else if (c.nr == 2 && c.budget > 0) snprintf(nrs, sizeof nrs, " B%dMS", c.budget);
     else if (c.nr == 2) snprintf(nrs, sizeof nrs, " DYN");
-    snprintf(g_sw_label, sizeof g_sw_label, "%s %dX%d%s", c.gen == 3 ? "AMD" : "NV", c.cap, c.mult, nrs);
+    char nes[16] = "";   // LR108
+    if (c.ne > 0) snprintf(nes, sizeof nes, " NR1/%d%s", c.ne, c.nh == 0 ? " NH" : "");
+    snprintf(g_sw_label, sizeof g_sw_label, "%s %dX%d%s%s", c.gen == 3 ? "AMD" : "NV", c.cap, c.mult, nrs, nes);
 }
 
 void sweep_start()
@@ -1814,7 +1837,7 @@ void sweep_start()
     {
         char l[400]; snprintf(l, sizeof l, "[MGPU][BM3] BenchSweep: skipped what it could not read: %s "
                               "(write gen:CAPxMULT, e.g. amd:40x4,nv:50x3; AMD 2-4x, NVIDIA 2-6x, cap 20-240; "
-                              "optional @60 / @dyn / @b8 for neural resolution)", bad);
+                              "optional @60 / @dyn / @b8 for neural resolution, /1 /2 /3 for NrInterval, /2n /3n without the hold)", bad);
         mgpu::diag::warn(l);
     }
     if (!any) { set_msg("Sweep not started: BenchSweep in mgpu.ini lists no configuration it can read.", "SWEEP NOT STARTED", 4000); return; }
@@ -1823,6 +1846,8 @@ void sweep_start()
             mgpu::diag::warn("[MGPU][BM3] AMD 3x needs the rebuilt AMD DLL - that step will show what actually ran (see \"ran as\").");
     g_sw_cfg.swap(cfg);
     g_sw_lines.clear();
+    g_sw_ne0 = mgpu::nrreuse::interval();   // LR108
+    g_sw_nh0 = mgpu::nrreuse::hold() ? 1 : 0;   // LR109
     g_sw_rounds = get(S_SW_ROUNDS);
     g_sw_settle = get(S_SW_SETTLE);
     g_sw_dwell  = get(S_SW_SEC);
@@ -1996,6 +2021,8 @@ void sweep_write(const char *state, bool final, std::vector<sw_score> &rows,
 void sweep_finish(const char *why)
 {
     mgpu::gpu1::ui_bs_end();   // also lets go of the held resolution (BM5)
+    if (g_sw_ne0 > 0) { mgpu::nrreuse::set_interval(g_sw_ne0); g_sw_ne0 = 0; }   // LR108: NrInterval as before the sweep
+    if (g_sw_nh0 >= 0) { mgpu::nrreuse::set_hold(g_sw_nh0 != 0); g_sw_nh0 = -1; }   // LR109: NrPaceHold likewise
     g_bm_dly_ovr.store(-1); g_bm_len_ovr.store(-1);
     g_sw_in_step = false;
     g_sw.store(0);
@@ -2130,6 +2157,8 @@ void sweep_tick()
     if (idx >= g_sw_steps.load()) { sweep_finish("done"); return; }
     const sw_cfg &c = g_sw_cfg[(size_t)idx % g_sw_cfg.size()];
     mgpu::gpu1::ui_bs_apply(c.gen, c.cap, c.mult);
+    if (c.ne > 0) mgpu::nrreuse::set_interval(c.ne);   // LR108: restored when the sweep ends
+    if (c.nh >= 0) mgpu::nrreuse::set_hold(c.nh != 0);   // LR109: likewise
     // NB2: this configuration's own neural resolution, else the sweep-wide rule.
     if (c.nr == 1)
     {

@@ -64,10 +64,9 @@
 // a wrong name, on the one line whose entire job is to stop a report
 // misidentifying a build. Caught by a control run rather than by a reader,
 // which is the only reason it is not in somebody's issue thread.
-#define MGPU_VERSION_STR "3.0"
+#include "version.h"   // LR117: MGPU_VERSION_STR, MGPU_SOURCE_TAG - shared with the file's version info
 // VR2: the fork's build tag, shared by the R141 log line and the panel footer
 // so the two can never disagree. Bump it with every shipped change.
-#define MGPU_SOURCE_TAG "LR106"
 // BV1: which of the two builds this is, in the R141 line and the panel footer.
 #ifdef MGPU_PRODUCTION
 #define MGPU_FLAVOUR "release"
@@ -118,6 +117,7 @@ const char *about_build()   { return MGPU_SOURCE_TAG ", built " __DATE__; }
 #include <reshade.hpp>
 #include "panel_theme.hpp"   // TH1
 #include "tstab.hpp"         // TC1
+#include "nrreuse.hpp"       // NE1
 #include "cpuprof.hpp"       // CP1
 #include "panel_anim.hpp"    // PA1
 
@@ -1708,7 +1708,9 @@ static void draw_mgpu_overlay_body(reshade::api::effect_runtime *)
         // ONE line, and it goes red when the setting it warns about is active. The
         // panel used to carry six lines of explanation here; a warning nobody
         // finishes reading is not a warning. The reasoning is in mgpu.ini.
-        if (passes >= 2)
+        if (passes >= 2 && mgpu::gpu1::ui_fov_mode() == 4)   // LR113
+            ImGui::TextDisabled("x2 with Foveation: pass 2 runs on the foveated region only.");
+        else if (passes >= 2)
             ImGui::TextColored(ImVec4(1.0f, 0.35f, 0.25f, 1.0f),
                                "x2 is free to the game but holds the second GPU near its power "
                                "limit. x1 recommended.");
@@ -1727,6 +1729,97 @@ static void draw_mgpu_overlay_body(reshade::api::effect_runtime *)
             ImGui::SameLine();
             if (ui_tip(ImGui::RadioButton("Fast (B)##nm2", &nm2, 2), "The small network on the 2nd pass.")) mgpu::gpu1::ui_set_nr_model2(2);
             ImGui::TextDisabled("Used at x2. Applies on the next launch.");
+        }
+
+        // ---- LR113/LR114: Foveation - Off / Centre / Band ----
+        // WHERE neural rendering happens. How sharp follows the global setting:
+        // with Custom scale (DLSS On The Second GPU) every pass, the region's
+        // too, runs at the Resolution scale; with it off, at native resolution.
+        // Passes decides the rest: x1 = only the region is neural rendered (the
+        // rest is the game's own picture); x2 = the whole picture gets pass 1
+        // and the region also gets pass 2. Stored as FovNR=4 + FovShape; FovNR
+        // 1-3 from an older mgpu.ini still run as they did.
+        ImGui::SeparatorText("Foveation");
+        {
+            int fm = mgpu::gpu1::ui_fov_mode();
+            {
+                static const char *const fn[] = { "Off", "Centre", "Band" };
+                int pick = fm == 0 ? 0 : fm == 2 ? 2 : fm == 4 ? (mgpu::gpu1::ui_fov_shape() ? 2 : 1) : 1;
+                for (int i = 0; i < 3; ++i)
+                {
+                    if (i > 0) ImGui::SameLine();
+                    char b[40];
+                    snprintf(b, sizeof b, "%s##fv%d", fn[i], i);
+                    if (ui_tip(ImGui::RadioButton(b, &pick, i),
+                               "Neural rendering focused on the centre (or a band).\n"
+                               "x1 passes: ONLY that region is neural rendered - the rest stays the\n"
+                               "game's own picture, blended with a soft edge. Saves neural-card time.\n"
+                               "x2 passes: the whole picture gets pass 1, the region also gets pass 2.\n"
+                               "Sharpness follows Custom scale: on = the Resolution scale, off = native."))
+                    {
+                        if (i == 0) mgpu::gpu1::ui_set_fov_mode(0);
+                        else { mgpu::gpu1::ui_set_fov_shape(i == 2 ? 1 : 0); mgpu::gpu1::ui_set_fov_mode(4); }
+                        fm = mgpu::gpu1::ui_fov_mode();
+                    }
+                }
+            }
+            if (fm != 0)
+            {
+                const bool band_shape = fm == 2 || (fm == 4 && mgpu::gpu1::ui_fov_shape() == 1);
+                const int fa = mgpu::gpu1::ui_fov_area();
+                if (band_shape)
+                {
+                    ImGui::BeginDisabled(fa > 0);   // the screen-area slider decides instead
+                    int fb = mgpu::gpu1::ui_fov_band();
+                    if (ui_tip(ui_slider_int("Height##fv", &fb, 30, 90, "%d%%"), "Band height, as a share of the picture's height.")) mgpu::gpu1::ui_set_fov_band(fb);
+                    ImGui::EndDisabled();
+                    int bpv = mgpu::gpu1::ui_fov_bpos();
+                    const char *bpf = bpv == 0 ? "top" : bpv == 50 ? "middle" : bpv == 100 ? "bottom" : "%d";
+                    if (ui_tip(ui_slider_int("Position##fv", &bpv, 0, 100, bpf), "Band position: 0 top, 50 middle, 100 bottom.")) mgpu::gpu1::ui_set_fov_bpos(bpv);
+                    bool fw = mgpu::gpu1::ui_fov_fullw();
+                    if (ui_tip(ImGui::Checkbox("Full width on ultrawide##fv", &fw), "Lets the band run the full width on 21:9 and wider monitors (racing\ngames). Otherwise it stops at 16:9.")) mgpu::gpu1::ui_set_fov_fullw(fw);
+                }
+                else
+                {
+                    ImGui::BeginDisabled(fa > 0);
+                    int fp = mgpu::gpu1::ui_fov_pct();
+                    if (ui_tip(ui_slider_int("Size##fv", &fp, 30, 90, "%d%%"), "Centre box size, as a share of each side (60% of each side = 36% of the screen).")) mgpu::gpu1::ui_set_fov_pct(fp);
+                    ImGui::EndDisabled();
+                }
+                int fav = fa;
+                if (ui_tip(ui_slider_int("Screen area##fv", &fav, 0, 100, fav == 0 ? (band_shape ? "off (Height)" : "off (Size)") : "%d%% of screen"),
+                           "How much of the whole screen the region covers.\n"
+                           "60 = the box (or band) is 60% of the screen's area. A box keeps the\n"
+                           "screen's shape; a band gets the height that makes the area.\n"
+                           "0 = off: the Size / Height slider above decides.\n"
+                           "On an ultrawide a centre box stops at 16:9 (use a full-width band).\n"
+                           "Changing it restarts the region's NR history once."))
+                    mgpu::gpu1::ui_set_fov_area(fav);
+                const int cov = mgpu::gpu1::ui_fov_cov_x10();
+                if (cov > 0) ImGui::TextDisabled("Covers %.1f%% of the screen (last frame).", (double)cov / 10.0);
+                if (fm == 4)
+                {
+                    int fo = mgpu::gpu1::ui_fov_ofeather();
+                    if (ui_tip(ui_slider_int("Soft edge##fvo", &fo, 0, 50, "%d%%"),
+                               "Width of the blend at the region's edge. Wider hides NR's colour/light\nchange better where the region meets the rest of the picture."))
+                        mgpu::gpu1::ui_set_fov_ofeather(fo);
+                    const bool scaled = st.sr_on;   // Custom scale: SR is in the chain
+                    if (st.passes <= 1u)
+                        ImGui::TextDisabled(scaled ? "x1: only the region, at the Resolution scale; the rest is the game's own picture."
+                                                   : "x1: only the region, at native resolution; the rest is the game's own picture.");
+                    else
+                        ImGui::TextDisabled(scaled ? "x2: pass 1 on the whole picture, pass 2 on the region - both at the Resolution scale."
+                                                   : "x2: pass 1 on the whole picture, pass 2 on the region - both at native resolution.");
+                    if (scaled && mgpu::gpu1::ui_rs_recon() != 1)
+                        ImGui::TextColored(ImVec4(1.0f, 0.75f, 0.3f, 1.0f), "With Custom scale this needs Rebuild = Residual (Super Resolution > Advanced).");
+                }
+                else
+                {
+                    int ff = mgpu::gpu1::ui_fov_feather();
+                    if (ui_tip(ui_slider_int("Soft edge##fv", &ff, 0, 50, "%d%%"), "Width of the blend at the box's edge.")) mgpu::gpu1::ui_set_fov_feather(ff);
+                    ImGui::TextDisabled("Older setting from mgpu.ini (FovNR=%d: needs Custom scale and x1) - pick Centre or Band to switch.", fm);
+                }
+            }
         }
 
         // ---- Intensity ----
@@ -1762,6 +1855,46 @@ static void draw_mgpu_overlay_body(reshade::api::effect_runtime *)
                 mgpu::gpu1::ui_set_color_strength(cs);
             ImGui::TextDisabled("1.00 = the neural colours. Lower keeps its lighting but restores");
             ImGui::TextDisabled("the game's own hue and saturation (skin, cloth, foliage).");
+        }
+
+        // NE1: neural rendering on 1 of every N frames. Live; written to mgpu.ini.
+        ImGui::SeparatorText("Neural Render Rate");
+        {
+            int ne = mgpu::nrreuse::interval();
+            bool ch = false;
+            ch |= ui_tip(ImGui::RadioButton("Every frame##ne", &ne, 1), "Every real frame is neural-rendered (the default).");
+            ImGui::SameLine();
+            ch |= ui_tip(ImGui::RadioButton("1 in 2##ne", &ne, 2), "Neural rendering on every other real frame. The frames between show the\nlast neural frame moved into place with the game's motion vectors.\nAbout half the neural card's NR work, so the game can run faster.");
+            ImGui::SameLine();
+            ch |= ui_tip(ImGui::RadioButton("1 in 3##ne", &ne, 3), "Neural rendering on 1 of every 3 real frames. Saves more, but each neural\nframe is reused longer: more edge artifacts in fast motion.");
+            if (ch) { mgpu::nrreuse::set_interval(ne); (void)mgpu::gpu1::ui_ini_write("NrInterval", ne); }
+            if (ne > 1)
+            {
+                // LR109 NE2: on by default; off only to compare.
+                bool hold = mgpu::nrreuse::hold();
+                if (ui_tip(ImGui::Checkbox("Even timing##ne2", &hold),
+                           "Holds each reused frame until it is as late after capture as a neural frame,\n"
+                           "so real frames reach the screen evenly. The neural card's work is unchanged.\n"
+                           "Off: reused frames are shown as soon as they are ready - every other frame\n"
+                           "early, which can judder. On is recommended; [MGPU][NE2] in the log shows the hold."))
+                {
+                    mgpu::nrreuse::set_hold(hold);
+                    (void)mgpu::gpu1::ui_ini_write("NrPaceHold", hold ? 1 : 0);
+                }
+                const mgpu::nrreuse::stats ns = mgpu::nrreuse::snapshot();
+                if (ns.failed)
+                    ImGui::TextDisabled("Turned itself off for this run - see [MGPU][NE1] in the log.");
+                else if (!ns.active || ns.neural + ns.reused == 0)
+                    ImGui::TextDisabled("Waiting for the stream (starts with the next neural frame).");
+                else
+                {
+                    ImGui::TextDisabled("Reused %.0f%% of frames   warp GPU %.3f ms   cuts %u", (double)ns.reused_pct,
+                                        (double)ns.gpu_ms, ns.cuts);
+                    ImGui::TextDisabled("Filled from the game frame: off-screen %.1f%%  uncovered %.1f%%",
+                                        (double)ns.rej_off, (double)ns.rej_depth);
+                    ImGui::TextDisabled("Numbers refresh every 10 s. Needs the game's motion vectors.");
+                }
+            }
         }
 
         // TC1: temporal stabilisation. Live; written to mgpu.ini.
@@ -3638,64 +3771,7 @@ static void draw_mgpu_overlay_body(reshade::api::effect_runtime *)
                 ImGui::SameLine();
                 ImGui::TextDisabled("residual, area, bilinear");
 
-                // FV1: foveation. Centre at full resolution over the reduced
-                // picture. Needs Custom scale, rebuild = residual, one pass.
-                ImGui::Spacing();
-                ImGui::AlignTextToFramePadding();
-                ImGui::TextUnformatted("Foveated");
-                ImGui::SameLine(x0 + lab_w);
-                ImGui::BeginDisabled(rr != 1);
-                // FV2: off / centre box / lower band, in the same option columns.
-                int fm = mgpu::gpu1::ui_fov_mode();
-                {
-                    // FV4: "centre 2x" = the centre gets a second pass over the
-                    // one-pass picture. Second row, under "centre".
-                    static const char *const fn[] = { "Off", "Centre", "Band", "Centre 2x" };
-                    for (int i = 0; i < 4; ++i)
-                    {
-                        if (i == 3) ImGui::SetCursorPosX(x0 + lab_w + opt_w);
-                        else if (i > 0) ImGui::SameLine(x0 + lab_w + opt_w * (float)i);
-                        char b[40];
-                        snprintf(b, sizeof b, "%s##fv%d", fn[i], i);
-                        if (ui_tip(ImGui::RadioButton(b, &fm, i), "Full-resolution NR in the centre (or a band) over the reduced picture.\nCentre 2x adds a second pass on the centre. Needs Custom scale, the\nresidual rebuild and one pass.")) mgpu::gpu1::ui_set_fov_mode(i);
-                    }
-                }
-                if (fm != 0)
-                {
-                    ImGui::SetCursorPosX(x0 + lab_w);
-                    ImGui::SetNextItemWidth(ImGui::GetFontSize() * 10.0f);
-                    if (fm == 2)
-                    {
-                        int fb = mgpu::gpu1::ui_fov_band();
-                        if (ui_tip(ui_slider_int("Height##fv", &fb, 30, 90, "%d%%"), "Band height, as a share of the picture's height.")) mgpu::gpu1::ui_set_fov_band(fb);
-                        // FV3: where the band sits. 0 top, 50 middle, 100 bottom.
-                        ImGui::SetCursorPosX(x0 + lab_w);
-                        ImGui::SetNextItemWidth(ImGui::GetFontSize() * 10.0f);
-                        int bpv = mgpu::gpu1::ui_fov_bpos();
-                        const char *bpf = bpv == 0 ? "top" : bpv == 50 ? "middle" : bpv == 100 ? "bottom" : "%d";
-                        if (ui_tip(ui_slider_int("Position##fv", &bpv, 0, 100, bpf), "Band position: 0 top, 50 middle, 100 bottom.")) mgpu::gpu1::ui_set_fov_bpos(bpv);
-                        ImGui::SetCursorPosX(x0 + lab_w);
-                        bool fw = mgpu::gpu1::ui_fov_fullw();
-                        if (ui_tip(ImGui::Checkbox("Full width on ultrawide##fv", &fw), "Lets the band run the full width on 21:9 and wider monitors (racing\ngames). Otherwise it stops at 16:9.")) mgpu::gpu1::ui_set_fov_fullw(fw);
-                    }
-                    else
-                    {
-                        int fp = mgpu::gpu1::ui_fov_pct();
-                        if (ui_tip(ui_slider_int("Size##fv", &fp, 30, 90, "%d%%"), "Centre box size, as a share of each side.")) mgpu::gpu1::ui_set_fov_pct(fp);
-                    }
-                    ImGui::SetCursorPosX(x0 + lab_w);
-                    ImGui::SetNextItemWidth(ImGui::GetFontSize() * 10.0f);
-                    int ff = mgpu::gpu1::ui_fov_feather();
-                    if (ui_tip(ui_slider_int("Soft edge##fv", &ff, 0, 50, "%d%%"), "Width of the blend at the box's edge.")) mgpu::gpu1::ui_set_fov_feather(ff);
-                    if (fm == 3)
-                    {
-                        ImGui::SetCursorPosX(x0 + lab_w);
-                        ImGui::TextDisabled("Centre strength: pass 2 intensity.");
-                    }
-                    ImGui::SetCursorPosX(x0 + lab_w);
-                    ImGui::TextDisabled("Needs Custom scale and x1 passes.");
-                }
-                ImGui::EndDisabled();
+                // LR114: Foveation moved to Neural Rendering, under Passes.
                 ImGui::TreePop();
             }
 

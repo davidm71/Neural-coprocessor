@@ -672,12 +672,16 @@ void ui_nvml_keepalive();   // keep the NVML thread sampling (it idles 5 s after
 void ui_ini_read_word(const char *key, char *out, unsigned n);   // one word (no spaces), "" = absent
 float ui_tf_out_fps(); float ui_tf_expected_fps(); bool ui_tf_short();
 int  ui_tf_ceiling(); int ui_tf_retry_s();
-int  ui_fov_mode();    void ui_set_fov_mode(int m);       // FV1/FV2: 0 off, 1 centre, 2 lower band
+int  ui_fov_mode();    void ui_set_fov_mode(int m);       // FV1/FV2: 0 off, 1 centre, 2 band, 3 centre 2x, 4 region only (LR112)
 int  ui_fov_band();    void ui_set_fov_band(int v);
 int  ui_fov_bpos();    void ui_set_fov_bpos(int v);       // FV3: 0 top, 50 middle, 100 bottom
 bool ui_fov_fullw();   void ui_set_fov_fullw(bool on);
 int  ui_fov_pct();     void ui_set_fov_pct(int v);
 int  ui_fov_feather(); void ui_set_fov_feather(int v);
+int  ui_fov_shape();   void ui_set_fov_shape(int v);      // LR112: FovNR=4 0 centre box, 1 band
+int  ui_fov_area();    void ui_set_fov_area(int v);       // LR112: 0 = Size/Height sliders, 1..100 = % of the screen
+int  ui_fov_ofeather();void ui_set_fov_ofeather(int v);   // LR112: FovNR=4's soft edge
+int  ui_fov_cov_x10();                                    // LR112: last frame's region, tenths of % of the screen
 int  ui_nr_uic();      void ui_set_nr_uic(int v);
 // SC1: enlarge a below-monitor game frame with 0 off / 1 bilinear / 2 FSR 1 /
 // 3 NIS, sharpness 0-100. active = the window was sized to the monitor for it.
@@ -1085,6 +1089,11 @@ void stream_poll();
 // the cycling clear colour - T5's liveness proof - keeps running as it always
 // has.
 bool stream_present_gate(unsigned long timeout_ms);
+// NE2 (LR110): with NrInterval 2 or 3, a reused frame waits here until it is as
+// old as the average neural frame (NrPaceHold, default on), so frames are handed
+// on evenly. Ends early when the next game frame arrives. Bridge thread only;
+// call after stream_present_gate returns true, before fg_handoff / present_frame.
+void stream_pace_hold();
 
 // XT1 (IN85, log only): one line per destroy event that concerns the game -
 // what is still alive at that moment and which parts of the add-on hold it.

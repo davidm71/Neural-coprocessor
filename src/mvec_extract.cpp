@@ -14,6 +14,7 @@
 #include "calibrator.hpp"     // game_ngx_init_seen: a contract title never enters
 #include "probe.hpp"          // mvec_offer / mvec_defer (R280: two additive calls)
 #include "gpu_safety_d3d12.hpp"   // LR100: bounded drain + event-retention rule
+#include "mvec_sync.hpp"          // LR111: the per-frame submit sequence (tested with fault injection)
 
 #include <reshade.hpp>
 #include <d3d12.h>
@@ -62,8 +63,9 @@ namespace
     // release_objects() waits only for our own list. GRAVE_FRAMES rendered frames is
     // past any frame latency the swap chain allows. Game render thread only.
     const unsigned long long GRAVE_FRAMES = 8ull;
-    struct grave { reshade::api::resource r; unsigned long long due; };
-    grave g_grave[4] = {};
+    // LR115: never destroyed early - a proven target waits its GRAVE_FRAMES however
+    // many are waiting (LR114 destroyed the oldest at once when four were waiting).
+    mgpu::mvsync::graveyard<reshade::api::resource> g_gy;
     std::atomic<unsigned long long> g_staged_frame{~0ull};   // frame whose staging copy was recorded
     std::atomic<unsigned long long> g_copy_taken{0};        // frame of the last copy (R280d: every edge, last wins)
     std::atomic<unsigned> g_edges_frame{0};                  // R280d: copy edges seen this frame
@@ -81,8 +83,10 @@ namespace
     ID3D12GraphicsCommandList *g_list = nullptr;
     ID3D12Fence *g_fence = nullptr;
     HANDLE g_fence_ev = nullptr;
-    unsigned long long g_fence_v = 0;
-    unsigned g_parity = 0;
+    // LR111: which allocator is free, the last value signalled, failures -
+    // the rules and their fault-injection tests are in mvec_sync.hpp.
+    mgpu::mvsync::ring g_ring;
+    bool g_ring_said[8] = {};   // one log line per kind of failure, per build
     bool g_objects_ok = false, g_objects_tried = false;
     D3D12_RESOURCE_STATES g_target_state = D3D12_RESOURCE_STATE_COMMON;
     unsigned long long g_extracted = 0;
@@ -340,9 +344,19 @@ namespace
         for (int i = 0; i < 2; ++i)
             if (FAILED(g_d3d->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&g_alloc[i])))) { mgpu::diag::error("[MGPU][R280] command allocator failed - extraction off."); return false; }
         if (FAILED(g_d3d->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, g_alloc[0], nullptr, IID_PPV_ARGS(&g_list)))) { mgpu::diag::error("[MGPU][R280] command list failed - extraction off."); return false; }
-        g_list->Close();
+        if (FAILED(g_list->Close())) { mgpu::diag::error("[MGPU][R280] command list close failed - extraction off."); return false; }
         if (FAILED(g_d3d->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&g_fence)))) { mgpu::diag::error("[MGPU][R280] fence failed - extraction off."); return false; }
+        // LR111: checked. With a NULL event, SetEventOnCompletion BLOCKS until the
+        // fence is reached - the per-frame wait would have had no bound at all.
         g_fence_ev = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        if (g_fence_ev == nullptr)
+        {
+            snprintf(l, sizeof l, "[MGPU][R280] completion event failed (error %lu) - extraction off.", (unsigned long)GetLastError());
+            mgpu::diag::error(l);
+            return false;
+        }
+        g_ring = mgpu::mvsync::ring{};
+        for (bool &b : g_ring_said) b = false;
 
         snprintf(l, sizeof l, "[MGPU][R280] VIRTUAL VELOCITY TARGET built: source 0x%llx fmt=%u %ux%u -> our RG16F target 0x%llx (x,y in UV, as the engine wrote them). "
                               "The census sees it as a two-channel scene-sized candidate; the transport, GPU 1 and the warp test see Skyrim's shape.",
@@ -360,63 +374,122 @@ namespace
         return true;
     }
 
-    void reap(bool all)   // R280p: destroy what is due (all = at shutdown)
+    // ---- LR115: the pass's objects AND the target they write, one owner ----
+    // See mvec_sync.hpp (keeper / graveyard, tested). release_objects() decides,
+    // its callers no longer dispose of the target themselves.
+    struct bundle
     {
-        const unsigned long long f = g_frame.load(std::memory_order_relaxed);
-        for (grave &g : g_grave)
-            if (g.r.handle != 0 && (all || f >= g.due))
-            {
-                if (g_api_dev != nullptr) g_api_dev->destroy_resource(g.r);
-                g.r = { 0 }; g.due = 0;
-            }
-    }
-    void bury(reshade::api::resource t)   // R280p: withdrawn already by the caller
+        ID3D12GraphicsCommandList *list = nullptr;
+        ID3D12CommandAllocator *alloc[2] = {};
+        ID3D12DescriptorHeap *heap = nullptr;
+        ID3D12PipelineState *pso = nullptr;
+        ID3D12RootSignature *rs = nullptr;
+        ID3D12Fence *fence = nullptr;
+        HANDLE ev = nullptr;
+        ID3D12Resource *staging = nullptr;
+        reshade::api::resource target = { 0 };
+    };
+    mgpu::mvsync::keeper<bundle> g_kp;
+
+    void dispose_target(const reshade::api::resource &t, bool shutdown)
     {
         if (t.handle == 0) return;
-        const unsigned long long due = g_frame.load(std::memory_order_relaxed) + GRAVE_FRAMES;
-        for (grave &g : g_grave) if (g.r.handle == 0) { g.r = t; g.due = due; return; }
-        grave *old = &g_grave[0];   // full: the one that has waited longest goes now
-        for (grave &g : g_grave) if (g.due < old->due) old = &g;
-        if (g_api_dev != nullptr) g_api_dev->destroy_resource(old->r);
-        old->r = t; old->due = due;
+        if (shutdown) { if (g_api_dev != nullptr) g_api_dev->destroy_resource(t); }   // the device is alive during destroy_device
+        else g_gy.bury(t, g_frame.load(std::memory_order_relaxed), GRAVE_FRAMES);     // R280p: the tap may still copy it
+    }
+    // Only once completion is proven (or the device is gone): objects released, event closed, target disposed.
+    void free_bundle(const bundle &b, bool shutdown)
+    {
+        if (b.list) b.list->Release();
+        for (int i = 0; i < 2; ++i) if (b.alloc[i]) b.alloc[i]->Release();
+        if (b.heap) b.heap->Release();
+        if (b.pso) b.pso->Release();
+        if (b.rs) b.rs->Release();
+        if (b.fence) b.fence->Release();
+        if (b.ev) CloseHandle(b.ev);
+        if (b.staging) b.staging->Release();
+        dispose_target(b.target, shutdown);
+    }
+    // A kept bundle's own fence, read without waiting; its device, asked through the fence.
+    unsigned long long kept_completed(const bundle &b) { return b.fence ? b.fence->GetCompletedValue() : mgpu::mvsync::REMOVED; }
+    bool kept_removed(const bundle &b)
+    {
+        if (b.fence == nullptr) return true;
+        ID3D12Device *dev = nullptr;
+        if (FAILED(b.fence->GetDevice(__uuidof(ID3D12Device), reinterpret_cast<void **>(&dev))) || dev == nullptr) return false;
+        const bool rm = FAILED(dev->GetDeviceRemovedReason());
+        dev->Release();
+        return rm;
+    }
+    unsigned poll_kept(bool shutdown)
+    {
+        if (g_kp.kept.empty()) return 0u;
+        const unsigned n = g_kp.poll([](const bundle &b) { return kept_completed(b); },
+                                     [](const bundle &b) { return kept_removed(b); },
+                                     [&](const bundle &b) { free_bundle(b, shutdown); });
+        if (n != 0u)
+        {
+            char l[200];
+            snprintf(l, sizeof l, "[MGPU][MV] %u kept vector pass(es) finished on the GPU - their objects and target released now "
+                                  "(%zu still kept) (LR115).", n, g_kp.kept.size());
+            mgpu::diag::info(l);
+        }
+        return n;
     }
 
-    void release_objects()
+    void reap(bool all)   // R280p: destroy what is due (all = at shutdown); LR115: and free kept bundles now proven
+    {
+        (void)poll_kept(all);
+        g_gy.reap(g_frame.load(std::memory_order_relaxed), all,
+                  [](const reshade::api::resource &t) { if (g_api_dev != nullptr) g_api_dev->destroy_resource(t); });
+    }
+
+    // LR115: returns whether the pass's GPU work was PROVEN finished. Either way
+    // it owns the outcome for the objects AND the virtual target: proven -> freed
+    // now (target to the grave, or destroyed at shutdown); not proven -> kept
+    // together as one bundle until its fence passes or the device is gone. The
+    // callers only withdraw the target from the transport; they never destroy it.
+    bool release_objects(bool shutdown)
     {
         // LR100: the shared bounded drain (2 s as before, its own event, the
-        // device asked for removal). If our last list cannot be confirmed
-        // finished, everything it uses is LEFT ALLOCATED, and g_fence_ev -
-        // which a timed-out per-frame wait may have left registered - is kept
-        // open: the driver may still set it.
-        if (g_fence != nullptr && g_fence_v != 0)
+        // device asked for removal). LR111: to the last value actually
+        // SIGNALLED; a list whose Signal failed is unproven unless the device
+        // is gone. A timed-out drain leaves g_fence_ev possibly registered: it
+        // stays open with the bundle (the driver may still set it).
+        bool proven = true;
+        if (g_fence != nullptr && (g_ring.last != 0 || g_ring.any_unknown()))
         {
-            const mgpu::gpusafe::drain_r dr = mgpu::gpusafe::drain_fence_self(g_fence, g_fence_v, 2000, 0);
-            if (!dr.drained && !dr.removed)
-            {
-                mgpu::diag::warn("[MGPU][MV] release: our last vector copy did not finish within 2 s - its D3D12 "
-                                 "objects are left allocated rather than released while in use (LR100).");
-                g_list = nullptr; g_alloc[0] = g_alloc[1] = nullptr; g_heap = nullptr; g_pso = nullptr;
-                g_rs = nullptr; g_fence = nullptr; g_fence_ev = nullptr; g_staging = nullptr;
-            }
+            const mgpu::gpusafe::drain_r dr = g_ring.last != 0
+                ? mgpu::gpusafe::drain_fence_self(g_fence, mgpu::mvsync::drain_value(g_ring), 2000, 0)
+                : mgpu::gpusafe::drain_r{ true, g_fence->GetCompletedValue() == mgpu::mvsync::REMOVED };
+            proven = mgpu::mvsync::may_free(g_ring, dr.drained, dr.removed);
+            if (!proven)
+                mgpu::diag::warn(dr.drained
+                                 ? "[MGPU][MV] release: a vector copy ran whose fence Signal had failed, so its completion "
+                                   "cannot be proven - its D3D12 objects AND the virtual target it writes are kept together "
+                                   "until the device is gone (LR111/LR115)."
+                                 : "[MGPU][MV] release: our last vector copy did not finish within 2 s - its D3D12 objects AND "
+                                   "the virtual target it writes are kept together until its fence passes (checked each frame, "
+                                   "no wait) (LR100/LR115).");
         }
-        if (g_list) { g_list->Release(); g_list = nullptr; }
-        for (int i = 0; i < 2; ++i) if (g_alloc[i]) { g_alloc[i]->Release(); g_alloc[i] = nullptr; }
-        if (g_heap) { g_heap->Release(); g_heap = nullptr; }
-        if (g_pso) { g_pso->Release(); g_pso = nullptr; }
-        if (g_rs) { g_rs->Release(); g_rs = nullptr; }
-        if (g_fence) { g_fence->Release(); g_fence = nullptr; }
-        if (g_fence_ev) { CloseHandle(g_fence_ev); g_fence_ev = nullptr; }
-        if (g_staging) { g_staging->Release(); g_staging = nullptr; }
-        g_target = nullptr; g_target_api = { 0 };   // the caller destroys it: buried on inert / reset (R280p), at once at shutdown
+        bundle bd;
+        bd.list = g_list; bd.alloc[0] = g_alloc[0]; bd.alloc[1] = g_alloc[1]; bd.heap = g_heap; bd.pso = g_pso;
+        bd.rs = g_rs; bd.fence = g_fence; bd.ev = g_fence_ev; bd.staging = g_staging; bd.target = g_target_api;
+        (void)g_kp.release(bd, proven, mgpu::mvsync::hold_of(g_ring), [&](const bundle &b) { free_bundle(b, shutdown); });
+        g_list = nullptr; g_alloc[0] = g_alloc[1] = nullptr; g_heap = nullptr; g_pso = nullptr; g_rs = nullptr;
+        g_fence = nullptr; g_fence_ev = nullptr; g_staging = nullptr;
+        g_target = nullptr; g_target_api = { 0 };   // owned by the bundle now (freed or kept)
         g_objects_ok = false;
+        g_ring = mgpu::mvsync::ring{};
+        return proven;
     }
     // R280g/R280h: everything built at the old size goes; the decision runs again at the
     // new one. Called from on_finish_effects (the game's render thread, between frames).
     void reset_to(unsigned w, unsigned h)
     {
         const reshade::api::resource t = g_target_api;
-        release_objects();
-        if (t.handle != 0) { mgpu::probe::mvec_withdraw((unsigned long long)t.handle); bury(t); }   // R280p
+        (void)release_objects(false);   // LR115: disposes of the target too (grave, or kept with its objects)
+        if (t.handle != 0) mgpu::probe::mvec_withdraw((unsigned long long)t.handle);   // R280p: out of the transport now
         // R280i: x_active stays TRUE - the title is still on the R280 path; the judge must
         // not fall back to the R278 branch (which writes MVecLearned=99) while we rebuild.
         g_src.store(0); g_src_fmt = 0; g_objects_tried = false; g_objects_ok = false; g_zeroed = false;
@@ -512,8 +585,8 @@ void on_finish_effects(void *reshade_command_list, void *reshade_command_queue)
         if (g_objects_ok || g_src.load(std::memory_order_relaxed) != 0)
         {
             const reshade::api::resource t = g_target_api;
-            release_objects();
-            if (t.handle != 0) { mgpu::probe::mvec_withdraw((unsigned long long)t.handle); bury(t); }   // R280p
+            (void)release_objects(false);   // LR115
+            if (t.handle != 0) mgpu::probe::mvec_withdraw((unsigned long long)t.handle);   // R280p
             g_src.store(0); g_src_fmt = 0; g_objects_tried = false;
         }
         if (g_deferring) { g_deferring = false; mgpu::probe::mvec_defer(false); }
@@ -615,43 +688,85 @@ void on_finish_effects(void *reshade_command_list, void *reshade_command_queue)
     // ---- our list: staging -> target (x,y), on the game's queue ----
     ID3D12CommandQueue *gq = reinterpret_cast<ID3D12CommandQueue *>(static_cast<uintptr_t>(q->get_native()));
     if (gq == nullptr) return;
-    // the allocator of this parity must be free: wait for the fence of two frames ago
-    if (g_fence_v >= 2 && g_fence->GetCompletedValue() < g_fence_v - 1)
+    // LR111: the submit sequence is mvsync::run - each allocator is reset only
+    // once the fence passed the value that covers ITS last list, a failed Close
+    // is never executed, the value advances only on a Signal that worked, and
+    // the 20 ms wait needs an event whose registration succeeded. The rules
+    // and the fault-injection tests: mvec_sync.hpp, tests/mvec_sync_test.cpp.
+    struct gpu_ops
     {
-        g_fence->SetEventOnCompletion(g_fence_v - 1, g_fence_ev);
-        WaitForSingleObject(g_fence_ev, 20);
-        // LR100: a 20 ms timeout (or an early wake left by an earlier
-        // timed-out registration on this event) is not completion - and the
-        // allocator is RESET next. Still running: skip this frame's vector
-        // pass (the target keeps the previous frame's vectors), as the other
-        // early returns above do, rather than reset an allocator in use.
-        // A removed device reads UINT64_MAX and goes on as before.
-        if (g_fence->GetCompletedValue() < g_fence_v - 1) return;
-    }
-    ID3D12CommandAllocator *al = g_alloc[g_parity]; g_parity ^= 1u;
-    if (FAILED(al->Reset()) || FAILED(g_list->Reset(al, g_pso))) return;
-
-    D3D12_RESOURCE_BARRIER b[2] = {};
-    b[0].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION; b[0].Transition.pResource = g_staging;
-    b[0].Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST; b[0].Transition.StateAfter = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
-    b[0].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-    b[1].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION; b[1].Transition.pResource = g_target;
-    b[1].Transition.StateBefore = g_target_state; b[1].Transition.StateAfter = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
-    b[1].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-    g_list->ResourceBarrier(2, b);
-    g_list->SetComputeRootSignature(g_rs);
-    ID3D12DescriptorHeap *heaps[1] = { g_heap };
-    g_list->SetDescriptorHeaps(1, heaps);
-    g_list->SetComputeRootDescriptorTable(0, g_heap->GetGPUDescriptorHandleForHeapStart());
+        ID3D12CommandQueue *q;
+        int hr_close = 0, hr_signal = 0, hr_reset = 0;
+        unsigned cur = 0;
+        const unsigned *c;
+        unsigned long long completed() { return g_fence->GetCompletedValue(); }
+        bool has_event() { return g_fence_ev != nullptr; }
+        int register_wait(unsigned long long v) { ResetEvent(g_fence_ev); return (int)g_fence->SetEventOnCompletion(v, g_fence_ev); }
+        void wait(unsigned ms) { (void)WaitForSingleObject(g_fence_ev, ms); }
+        int reset(unsigned p)
+        {
+            HRESULT hr = g_alloc[p]->Reset();
+            if (SUCCEEDED(hr)) hr = g_list->Reset(g_alloc[p], g_pso);
+            hr_reset = (int)hr; cur = p;
+            return (int)hr;
+        }
+        void record()
+        {
+            D3D12_RESOURCE_BARRIER b[2] = {};
+            b[0].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION; b[0].Transition.pResource = g_staging;
+            b[0].Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST; b[0].Transition.StateAfter = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+            b[0].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+            b[1].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION; b[1].Transition.pResource = g_target;
+            b[1].Transition.StateBefore = g_target_state; b[1].Transition.StateAfter = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+            b[1].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+            g_list->ResourceBarrier(2, b);
+            g_list->SetComputeRootSignature(g_rs);
+            ID3D12DescriptorHeap *heaps[1] = { g_heap };
+            g_list->SetDescriptorHeaps(1, heaps);
+            g_list->SetComputeRootDescriptorTable(0, g_heap->GetGPUDescriptorHandleForHeapStart());
+            g_list->SetComputeRoot32BitConstants(1, 4, c, 0);
+            g_list->Dispatch((g_w + 7u) / 8u, (g_h + 7u) / 8u, 1u);
+            b[0].Transition.StateBefore = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE; b[0].Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
+            g_list->ResourceBarrier(1, &b[0]);   // staging back to COPY_DEST for the next mid-frame copy
+        }
+        int close() { hr_close = (int)g_list->Close(); return hr_close; }
+        void execute() { ID3D12CommandList *lists[1] = { g_list }; q->ExecuteCommandLists(1, lists); }
+        int signal(unsigned long long v) { hr_signal = (int)q->Signal(g_fence, v); return hr_signal; }
+        bool removed() { return g_d3d != nullptr && FAILED(g_d3d->GetDeviceRemovedReason()); }
+    };
     const unsigned c[4] = { g_w, g_h, zero_pass ? 1u : 0u, 0 };
-    g_list->SetComputeRoot32BitConstants(1, 4, c, 0);
-    g_list->Dispatch((g_w + 7u) / 8u, (g_h + 7u) / 8u, 1u);
-    b[0].Transition.StateBefore = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE; b[0].Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
-    g_list->ResourceBarrier(1, &b[0]);   // staging back to COPY_DEST for the next mid-frame copy
-    g_list->Close();
-    ID3D12CommandList *lists[1] = { g_list };
-    gq->ExecuteCommandLists(1, lists);
-    gq->Signal(g_fence, ++g_fence_v);
+    gpu_ops ops{ gq, 0, 0, 0, 0, c };
+    const mgpu::mvsync::step st = mgpu::mvsync::run(g_ring, ops, 20u);
+    using mgpu::mvsync::step;
+    if (st != step::done && st != step::busy)
+    {
+        const unsigned k = (unsigned)st;
+        if (k < 8u && !g_ring_said[k])
+        {
+            g_ring_said[k] = true;
+            const char *what = st == step::signal_failed  ? "the fence Signal after our vector pass failed - the pass ran, its allocator is held until a later Signal covers it"
+                             : st == step::recover_failed ? "the covering fence Signal failed - this frame's vector pass is skipped"
+                             : st == step::reset_failed   ? "the allocator / command list Reset failed - this frame's vector pass is skipped"
+                             : st == step::close_failed   ? "our command list failed to close - it was NOT executed, this frame's vector pass is skipped"
+                             :                              "the vector pass stopped (device removed, or 3 failed submissions in a row)";
+            char l[400];
+            snprintf(l, sizeof l, "[MGPU][MV] %s (Reset 0x%08X, Close 0x%08X, Signal 0x%08X, %u in a row) (LR111).",
+                     what, (unsigned)ops.hr_reset, (unsigned)ops.hr_close, (unsigned)ops.hr_signal, g_ring.fails);
+            mgpu::diag::warn(l);
+        }
+        if (g_ring.off)
+        {
+            // No more passes on this target: take it out of the transport so GPU 1
+            // gets NO vectors (its usual path) rather than the last ones forever.
+            // The objects stay until reset/shutdown, which frees them only if proven.
+            mgpu::probe::mvec_withdraw((unsigned long long)g_target_api.handle);
+            g_objects_ok = false;
+            mgpu::diag::warn("[MGPU][MV] motion-vector extraction stopped for this target - vectors absent from here "
+                             "(a size change or the next launch builds it again) (LR111).");
+            return;
+        }
+    }
+    if (!mgpu::mvsync::executed(st)) return;   // nothing reached the GPU: no state change, no barrier below
     g_target_state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
 
     // ---- on ReShade's list (executed after ours on the same queue): the target's
@@ -685,10 +800,19 @@ void shutdown()
     mgpu::gpu1::set_mvec_extract_deciding(false);   // R280j
     g_src.store(0);
     if (g_deferring) { g_deferring = false; mgpu::probe::mvec_defer(false); }
-    const reshade::api::resource t = g_target_api;
-    release_objects();   // waits for our last list, then drops our objects
-    if (t.handle != 0 && g_api_dev != nullptr) g_api_dev->destroy_resource(t);   // the device is alive during destroy_device
-    reap(true);   // R280p: and anything still waiting in the grave
+    // LR115: release_objects waits (bounded) for our last list and then destroys the
+    // target with its objects - or, unproven, keeps them together; kept bundles get
+    // one last look (no wait) and what is still unfinished is left allocated.
+    (void)release_objects(true);
+    reap(true);   // R280p: the grave (as before) and the kept bundles now proven
+    if (!g_kp.kept.empty())
+    {
+        char l[260];
+        snprintf(l, sizeof l, "[MGPU][MV] shutdown: %zu vector pass(es) not proven finished - their D3D12 objects and "
+                              "virtual target are left allocated rather than destroyed under the GPU (LR115).", g_kp.kept.size());
+        mgpu::diag::warn(l);
+        g_kp.kept.clear();   // leaked on purpose (gpu_safety rule 3)
+    }
     g_api_dev = nullptr;
     g_on.store(false);
 }

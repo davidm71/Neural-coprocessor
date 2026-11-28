@@ -10,3 +10,11 @@ build/
 # makes /tmp unreliable for curl/tar arguments.
 _dl/
 /dist/
+
+# Local testing directory
+/test/
+/installer/
+
+# Private installer components
+/installer/
+/tests/explorer_reg_test.cpp

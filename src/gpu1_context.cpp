@@ -64,6 +64,8 @@
 #include "dx11_producer.hpp"   // 0.3.1 backport: HudLess is D3D12-only
 #include "nr16.hpp"   // 0.3.1 R208: optional FP16 input to DLSS-NR (NRInput16=4)
 #include "tstab.hpp"  // TC1: temporal stabilisation of the NR output (TemporalStab, off by default)
+#include "fov_region.hpp"   // LR112: where the foveated rectangle goes (all modes), tested
+#include "nrreuse.hpp"  // NE1: neural rendering on 1 of every N frames (NrInterval, 1 = every frame)
 #include "nb_logic.hpp"   // NB3: the timestamp / budget decisions (tested in tests/nb_logic_test.cpp)
 #include "cpuprof.hpp"    // CP1: CPU cost of the per-frame paths (CpuProfile=1)
 #include "gpu_safety.hpp" // SF1: GPU error-path rules
@@ -577,6 +579,12 @@ static std::atomic<int> g_fov_bpos{50};   // FovBandPos: FV3 band position, 0 to
 static std::atomic<int> g_fov_fullw{0};   // FovFullWidth: FV3 1 = band spans an ultrawide's full width
 static std::atomic<int> g_fov_pct{60};    // FovSize: centre width/height, % of the picture
 static std::atomic<int> g_fov_feather{15};// FovFeather: soft edge, % of the centre's smaller side
+// LR112: FovNR=4 region only - the region neural rendered, the rest the game's picture.
+static std::atomic<int> g_fov_shape{0};    // FovShape (mode 4): 0 centre box, 1 band
+static std::atomic<int> g_fov_area{0};     // FovArea: 0 = FovSize/FovBand decide; 1..100 = % of the screen (all modes)
+static std::atomic<int> g_fov_ofeather{40};// FovOnlyFeather (mode 4): soft edge, % - wider by default (NR shifts colour/light)
+static std::atomic<int> g_fov_cov{0};      // the last frame's region, tenths of a % of the screen (panel)
+static std::atomic<int> g_fov_kind{0};     // LR114: 1 scaled x1, 2 scaled x2, 3 native x1, 4 native x2 (last frame)
 static std::atomic<int> g_nr_uic{0};     // NRUICorrection: 0 auto (unset), 1 off, 2 on
 // DV1: versions of the NVIDIA DLLs this session loaded, for the panel.
 static std::mutex g_dv_mx;
@@ -641,6 +649,8 @@ static thread_local unsigned long long t_fg_cap = 0;
 // neural stage finished. The bridge thread shows it right away; with frame
 // generation it travels with the job to the present thread.
 static std::atomic<unsigned long long> g_lat_cap_qpc{0};
+static std::atomic<unsigned long long> g_ne_t0{0};   // LR116: QPC when the bridge started on that frame
+static std::atomic<int> g_ne_kind{0};   // NE2: that frame was 1 neural / 2 reused (NrInterval > 1), 0 otherwise (bridge thread)
 // FW1: the QPC time the picture the present thread is showing belongs to - the
 // real frame's hand-over time, or for an in-between frame its place between
 // the previous real frame and this one. 0 = unknown.
@@ -1669,6 +1679,15 @@ static void nb_take(int cur, double *avg, unsigned *n)
     std::lock_guard<std::mutex> lk(g_gb_mx);
     g_nb_win.take(cur, avg, n);
 }
+// LR112 (FV6): the foveated region pass's own GPU time, per finished list.
+static double g_fv_ms = 0.0;
+static unsigned g_fv_n = 0;
+static int g_fv_mode_seen = 0;
+static void fv_note(double ms, int mode)
+{
+    std::lock_guard<std::mutex> lk(g_gb_mx);
+    g_fv_ms += ms; ++g_fv_n; g_fv_mode_seen = mode;
+}
 int ui_frame_gen();
 static void gb_report(double dt, double real_fps, double shown_fps)
 {
@@ -1679,9 +1698,11 @@ static void gb_report(double dt, double real_fps, double shown_fps)
     double hdr, uu[4]; unsigned un;   // GB4
     double nra = 0.0, fgs = 0.0; unsigned nra_n = 0, fgs_n = 0;   // NB1
     unsigned long long nb_bad = 0;                                 // NB3
+    double fv_ms = 0.0; unsigned fv_n = 0; int fv_mode = 0;        // LR112 (FV6)
     {
         std::lock_guard<std::mutex> lk(g_gb_mx);
         nra = g_gb_nra; fgs = g_gb_fgs; nra_n = g_gb_nra_n; fgs_n = g_gb_fgs_n; nb_bad = g_gb_nb_bad;
+        fv_ms = g_fv_ms; fv_n = g_fv_n; fv_mode = g_fv_mode_seen; g_fv_ms = 0.0; g_fv_n = 0;   // LR112
         g_gb_nra = g_gb_fgs = 0.0; g_gb_nra_n = g_gb_fgs_n = 0; g_gb_nb_bad = 0;
         hdr = g_gb_hdr; for (int i = 0; i < 4; ++i) { uu[i] = g_gb_u[i]; g_gb_u[i] = 0.0; } un = g_gb_u_n;
         g_gb_hdr = 0.0; g_gb_u_n = 0;
@@ -1733,6 +1754,39 @@ static void gb_report(double dt, double real_fps, double shown_fps)
              n_sr ? "upscale (DLSS SR)" : "upscale (none in this list)", sr * per, n_sr ? sr / n_sr : 0.0,
              post_sr * per, post * per, a, r, x, q, b);
     mgpu::diag::info(l);
+    // LR112 (FV6): what neural rendering costs per neural frame, for comparing
+    // foveation settings. "NR alone" (NB1) is the reduced / full-frame pass;
+    // with FovNR 1-3 the full-resolution region pass runs after it and is NOT
+    // in NB1 (unchanged, it drives the dynamic resolution), so it is added
+    // here; with FovNR=4 there is no reduced pass and NB1 IS the region pass.
+    if (nra_n > 0 || fv_n > 0)
+    {
+        const double base = nra_n ? nra / nra_n : 0.0, reg = fv_n ? fv_ms / fv_n : 0.0;
+        const int mode = g_fov_on.load(std::memory_order_relaxed);
+        const double cov = (double)g_fov_cov.load(std::memory_order_relaxed) / 10.0;
+        char fl[600];
+        if (fv_n == 0 && mode == 4 && g_fov_kind.load(std::memory_order_relaxed) == 1)   // LR114: scaled x1
+            snprintf(fl, sizeof fl, "[MGPU][FV6] NR cost per neural frame over %.0f s: %.2f ms - REGION ONLY at the Resolution "
+                     "scale (x1): the region (%.1f%% of the screen) from the scaled picture, one pass (NR alone).", dt, base, cov);
+        else if (fv_n == 0)
+            snprintf(fl, sizeof fl, "[MGPU][FV6] NR cost per neural frame over %.0f s: %.2f ms (NR alone; no foveated region "
+                     "this window, FovNR=%d).", dt, base, mode);
+        else if (fv_mode == 5)   // LR113: foveation + x2
+            snprintf(fl, sizeof fl, "[MGPU][FV6] NR cost per neural frame over %.0f s: %.2f ms total = pass 1 on the whole "
+                     "picture %.2f ms (NR alone) + pass 2 on the region %.2f ms (%.1f%% of the screen; Foveation + x2).",
+                     dt, base + reg, base, reg, cov);
+        else if (fv_mode == 4)
+            snprintf(fl, sizeof fl, "[MGPU][FV6] NR cost per neural frame over %.0f s: %.2f ms - REGION ONLY (FovNR=4): the "
+                     "region pass %.2f ms for %.1f%% of the screen, no reduced pass (NR alone %.2f ms includes the few "
+                     "commands before it). Each NR pass has a fixed start-up cost: compare the region time with the "
+                     "full-frame NR alone time - if the cost were all area it would be %.0f%% of it.",
+                     dt, base > reg ? base : reg, reg, cov, base, cov);
+        else
+            snprintf(fl, sizeof fl, "[MGPU][FV6] NR cost per neural frame over %.0f s: %.2f ms total = NR alone %.2f ms (the "
+                     "reduced pass) + the full-resolution %s pass %.2f ms (%.1f%% of the screen, FovNR=%d).",
+                     dt, base + reg, base, fv_mode == 3 ? "centre 2nd" : "region", reg, cov, fv_mode);
+        mgpu::diag::info(fl);
+    }
     // GB4: where the unpack's time goes, per frame. GB5: and who did the copy.
     const unsigned cy = g_gb_cq_yes.exchange(0u), cf = g_gb_cq_fallback.exchange(0u), co = g_gb_cq_off.exchange(0u);
     char ul[900];
@@ -10505,6 +10559,15 @@ namespace
         int  fov_src_mode = 0;                  // FV4: which input the centre's history is of
         UINT fov_base_h = 0;                    // FV2: rows of R the base evaluate covers (0 = all)
         bool fov_base_reset = false;
+        bool fov_p2_reset = false;              // LR113: handle 2 last ran the foveated region (x2)
+        // LR114: foveation + x2 with Custom scale - pass 2 on the region of the
+        // SCALED picture: its output, and pass 1 + pass 2 mixed with the soft edge.
+        ID3D12Resource *sr_p2 = nullptr, *sr_mix = nullptr;
+        ID3D12RootSignature *rb_rs = nullptr;
+        ID3D12PipelineState *rb_pso = nullptr;
+        bool fov_native_said = false;
+        UINT fov_rsc_key[5] = {};               // LR114: scaled region on + its rect in the scaled picture
+        bool fov_rsc_said = false;
         UINT dr_w = 0, dr_h = 0;                // DR1: the part of R evaluated this frame (= R when off)
         ID3D12Resource *sr_expose   = nullptr;   // 1x1 R32_FLOAT = 1.0
         ID3D12RootSignature *ds_rs  = nullptr;
@@ -10687,6 +10750,11 @@ namespace
         ID3D12QueryHeap *tsheap = nullptr;
         ID3D12QueryHeap *gb_heap = nullptr;    // GB1: 2 marks around the DLSS SR evaluate; GB4: 3 more in the unpack
         ID3D12Resource *gb_read = nullptr;     // GB1: READBACK, 64 bytes (NB1: marks 5-7 at 40)
+        // LR112 (FV6): 2 marks around the foveated region's NR evaluate, every mode.
+        ID3D12QueryHeap *fv_qh = nullptr;
+        ID3D12Resource *fv_qread = nullptr;    // READBACK, 16 bytes
+        bool fv_marked = false, fv_was = false;
+        int  fv_rec_mode = 0, fv_was_mode = 0; // the FovNR mode the marked list ran
         bool gb_sr_marked = false;             // GB1: this list carries them
         bool gb_sr_was = false;                // GB1: the list being read carried them
         unsigned gb_u_marked = 0, gb_u_was = 0;   // GB4: unpack marks written (bit 0 = before depth, 1 = before MVec, 2 = before the field)
@@ -11776,6 +11844,11 @@ namespace
         // ELIMINATED and the remaining answer is units or sign. If it is not
         // flat, there is a desync no counter has shown us.
         unsigned long long nr_last_eval_fi = 0;
+        // NE1 (LR108): the reuse controller - the accepted neural frame, the last
+        // good neural frame, the reuse count. NrInterval > 1 only; at 1 it stays
+        // reset and the evaluate uses mv_el exactly as before. Rules:
+        // mgpu::nr_interval::tracker (tested).
+        mgpu::nr_interval::tracker ne;
         unsigned long long mvec_elapsed_hist[8] = {};   // [0]=1 frame .. [7]=8+
         unsigned long long mvec_elapsed_max = 0;
 
@@ -15441,10 +15514,15 @@ static bool g0_stage_release(stream_state &s, bool game_q_done)
         if (s.ds_heap != nullptr) { if (!sf_keep) s.ds_heap->Release(); s.ds_heap = nullptr; }
         if (!sf_keep) mgpu::nr16::release();   // R208: same point, same reason
         if (!sf_keep) mgpu::tstab::release();  // TC1: same point - the NR queue has drained
+        if (!sf_keep) mgpu::nrreuse::release();  // NE1: same point, same reason
         for (unsigned i = 0; i < 2u; ++i)
             if (s.sr_color[i] != nullptr) { if (!sf_keep) s.sr_color[i]->Release(); s.sr_color[i] = nullptr; }
         if (s.sr_depth  != nullptr) { if (!sf_keep) s.sr_depth->Release();  s.sr_depth  = nullptr; }
         if (s.sr_nrout  != nullptr) { if (!sf_keep) s.sr_nrout->Release();  s.sr_nrout  = nullptr; }
+        if (s.sr_p2     != nullptr) { if (!sf_keep) s.sr_p2->Release();     s.sr_p2     = nullptr; }   // LR114
+        if (s.sr_mix    != nullptr) { if (!sf_keep) s.sr_mix->Release();    s.sr_mix    = nullptr; }
+        if (s.rb_pso    != nullptr) { if (!sf_keep) s.rb_pso->Release();    s.rb_pso    = nullptr; }
+        if (s.rb_rs     != nullptr) { if (!sf_keep) s.rb_rs->Release();     s.rb_rs     = nullptr; }
         if (s.fov_out   != nullptr) { if (!sf_keep) s.fov_out->Release();   s.fov_out   = nullptr; }   // FV1
         s.fov_first = true;
         if (s.sr_expose != nullptr) { if (!sf_keep) s.sr_expose->Release(); s.sr_expose = nullptr; }
@@ -15554,6 +15632,9 @@ static bool g0_stage_release(stream_state &s, bool game_q_done)
         if (s.tsheap != nullptr) { if (!sf_keep) s.tsheap->Release(); s.tsheap = nullptr; }
         if (s.gb_heap != nullptr) { if (!sf_keep) s.gb_heap->Release(); s.gb_heap = nullptr; }   // GB1
         if (s.gb_read != nullptr) { if (!sf_keep) s.gb_read->Release(); s.gb_read = nullptr; }
+        if (s.fv_qh != nullptr) { if (!sf_keep) s.fv_qh->Release(); s.fv_qh = nullptr; }          // LR112
+        if (s.fv_qread != nullptr) { if (!sf_keep) s.fv_qread->Release(); s.fv_qread = nullptr; }
+        s.fv_marked = s.fv_was = false;
         if (s.nseal != nullptr) { if (!sf_keep) s.nseal->Release(); s.nseal = nullptr; }
         for (int i = 0; i < 2; ++i) if (s.cp_rb[i] != nullptr) { if (!sf_keep) s.cp_rb[i]->Release(); s.cp_rb[i] = nullptr; }   // R258
         s.cp_stage = 0; s.cp_n = 0; s.cp_written = false; s.cp_worse = 0; s.learn_on = false; s.learn_decided = false; s.learn_t0 = 0; s.learn_tapkey = -1; s.cp_win_n = 0;   // R278 / AU2
@@ -15929,17 +16010,19 @@ namespace
                 "{\n"
                 "  if (id.x >= gFull.x || id.y >= gFull.y) return;\n"
                 "  float2 sp = (float2(id.xy) + 0.5f) * float2(gSmall) / float2(gFull) - 0.5f;\n"
-                "  float3 d;\n"
-                "  if (gMode == 2u) { d = D(int2(floor(sp + 0.5f))); }\n"
+                "  float3 d; uint fm = gMode & 3u;\n"   // LR114: bit 2 = NR's change inside the region only
+                "  if (fm == 3u) { d = float3(0.0f, 0.0f, 0.0f); }\n"   // LR112: region only - the game's picture outside
+                "  else if (fm == 2u) { d = D(int2(floor(sp + 0.5f))); }\n"
                 "  else { int2 i = int2(floor(sp)); float2 f = sp - float2(i);\n"
-                "    if (gMode == 1u) { float4 wx = CR(f.x), wy = CR(f.y); d = 0;\n"
+                "    if (fm == 1u) { float4 wx = CR(f.x), wy = CR(f.y); d = 0;\n"
                 "      [unroll] for (int y = 0; y < 4; ++y) { float3 r = 0;\n"
                 "        [unroll] for (int x = 0; x < 4; ++x) r += wx[x] * D(i + int2(x-1, y-1));\n"
                 "        d += wy[y] * r; } }\n"
                 "    else { d = lerp(lerp(D(i), D(i + int2(1,0)), f.x),\n"
                 "                    lerp(D(i + int2(0,1)), D(i + int2(1,1)), f.x), f.y); } }\n"
                 "  float4 o = gOrig.Load(int3(id.xy, 0));\n"
-                "  float3 c = saturate(o.rgb + d);\n"
+                "  bool msk = (gMode & 4u) != 0u;\n"
+                "  float3 c = saturate(o.rgb + (msk ? float3(0.0f, 0.0f, 0.0f) : d));\n"
                 "  if (gFovR.z > gFovR.x && id.x >= gFovR.x && id.x < gFovR.z && id.y >= gFovR.y && id.y < gFovR.w) {\n"
                 "    uint ei = 0xFFFFFFu;\n"
                 "    if (gFovR.x > 0u) ei = min(ei, id.x - gFovR.x);\n"
@@ -15948,7 +16031,8 @@ namespace
                 "    if (gFovR.w < gFull.y) ei = min(ei, gFovR.w - 1u - id.y);\n"
                 "    float e = (float)ei;\n"
                 "    float w = saturate((e + 1.0f) / max(gFeather, 1.0f)); w = w * w * (3.0f - 2.0f * w);\n"
-                "    c = lerp(c, gFov.Load(int3(id.xy, 0)).rgb, w); }\n"
+                "    if (msk) c = saturate(o.rgb + d * w);\n"   // LR114: scaled region - NR's change, faded at the edge
+                "    else c = lerp(c, gFov.Load(int3(id.xy, 0)).rgb, w); }\n"
                 "  oOut[id.xy] = float4(c, o.a);\n"
                 "}\n";
             ID3DBlob *rcs = nullptr, *rerr = nullptr;
@@ -15999,6 +16083,66 @@ namespace
                                                      : "[MGPU][RS1] residual pass could not be built - DLSS SR is used.");
             }
             if (rerr != nullptr) rerr->Release();
+        }
+
+        // ---- LR114: the mix of pass 1 and pass 2 in the scaled picture ----
+        // out = pass 1, and inside the region lerp(pass 1, pass 2, soft edge).
+        // Foveation + x2 with Custom scale; built only if SR is (non-fatal).
+        if (s.rb_pso == nullptr)
+        {
+            static const char *kMixHLSL =
+                "Texture2D<float4> gA : register(t0);\n"
+                "Texture2D<float4> gB : register(t1);\n"
+                "RWTexture2D<float4> oM : register(u0);\n"
+                "cbuffer C : register(b0) { uint4 gR; uint2 gSz; float gFeather; uint gPad; };\n"
+                "[numthreads(8,8,1)]\n"
+                "void main(uint3 id : SV_DispatchThreadID)\n"
+                "{\n"
+                "  if (id.x >= gSz.x || id.y >= gSz.y) return;\n"
+                "  float4 a = gA.Load(int3(id.xy, 0));\n"
+                "  if (gR.z > gR.x && id.x >= gR.x && id.x < gR.z && id.y >= gR.y && id.y < gR.w) {\n"
+                "    uint ei = 0xFFFFFFu;\n"
+                "    if (gR.x > 0u) ei = min(ei, id.x - gR.x);\n"
+                "    if (gR.z < gSz.x) ei = min(ei, gR.z - 1u - id.x);\n"
+                "    if (gR.y > 0u) ei = min(ei, id.y - gR.y);\n"
+                "    if (gR.w < gSz.y) ei = min(ei, gR.w - 1u - id.y);\n"
+                "    float w = saturate(((float)ei + 1.0f) / max(gFeather, 1.0f)); w = w * w * (3.0f - 2.0f * w);\n"
+                "    a.rgb = lerp(a.rgb, gB.Load(int3(id.xy, 0)).rgb, w); }\n"
+                "  oM[id.xy] = a;\n"
+                "}\n";
+            ID3DBlob *mcs = nullptr, *merr = nullptr;
+            hr = p_compile(kMixHLSL, strlen(kMixHLSL), "fovmix", nullptr, nullptr, "main", "cs_5_1", 0, 0, &mcs, &merr);
+            if (SUCCEEDED(hr) && mcs != nullptr)
+            {
+                D3D12_DESCRIPTOR_RANGE mr[2] = {};
+                mr[0].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV; mr[0].NumDescriptors = 2; mr[0].BaseShaderRegister = 0;
+                mr[0].OffsetInDescriptorsFromTableStart = 0;
+                mr[1].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_UAV; mr[1].NumDescriptors = 1; mr[1].BaseShaderRegister = 0;
+                mr[1].OffsetInDescriptorsFromTableStart = 2;
+                D3D12_ROOT_PARAMETER mp[2] = {};
+                mp[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+                mp[0].DescriptorTable.NumDescriptorRanges = 2; mp[0].DescriptorTable.pDescriptorRanges = mr;
+                mp[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+                mp[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+                mp[1].Constants.ShaderRegister = 0; mp[1].Constants.Num32BitValues = 8;
+                mp[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+                D3D12_ROOT_SIGNATURE_DESC md{}; md.NumParameters = 2; md.pParameters = mp;
+                ID3DBlob *msig = nullptr;
+                if (SUCCEEDED(D3D12SerializeRootSignature(&md, D3D_ROOT_SIGNATURE_VERSION_1, &msig, nullptr)) &&
+                    SUCCEEDED(ndev->CreateRootSignature(0, msig->GetBufferPointer(), msig->GetBufferSize(), IID_PPV_ARGS(&s.rb_rs))))
+                {
+                    D3D12_COMPUTE_PIPELINE_STATE_DESC mpd{};
+                    mpd.pRootSignature = s.rb_rs;
+                    mpd.CS.pShaderBytecode = mcs->GetBufferPointer(); mpd.CS.BytecodeLength = mcs->GetBufferSize();
+                    if (FAILED(ndev->CreateComputePipelineState(&mpd, IID_PPV_ARGS(&s.rb_pso)))) s.rb_pso = nullptr;
+                }
+                if (msig != nullptr) msig->Release();
+            }
+            if (mcs != nullptr) mcs->Release();
+            if (merr != nullptr) merr->Release();
+            if (s.rb_pso == nullptr)
+                mgpu::diag::warn("[MGPU][FV7] the foveation mix pass could not be built - with Custom scale, x2 + foveation "
+                                 "runs pass 1 only (LR114).");
         }
 
         D3D12_DESCRIPTOR_HEAP_DESC hd{};
@@ -16463,7 +16607,7 @@ namespace
             if (s.hl3_on)
             {
                 s.hl3_on = false;
-                s.nr_first = true; s.fov_first = true; s.sr_first = true;
+                s.nr_first = true; s.fov_first = true; s.sr_first = true; s.ne.reset();   /* NE1 */
                 mgpu::diag::info("[MGPU][HL3] scene copy back - the menu check decides from here.");
             }
             return false;
@@ -16494,7 +16638,7 @@ namespace
         else if (!hold && s.hl3_on)
         {
             s.hl3_on = false;
-            s.nr_first = true; s.fov_first = true; s.sr_first = true;
+            s.nr_first = true; s.fov_first = true; s.sr_first = true; s.ne.reset();   /* NE1 */
             s.ui_menu = false;
             g_ui_menu.store(false, std::memory_order_relaxed);
             s.ui_menu_ev = s.ui_game_ev = 0;
@@ -17461,9 +17605,33 @@ namespace
             if (s.sr_color[i] != nullptr) { s.sr_color[i]->Release(); s.sr_color[i] = nullptr; }
         if (s.sr_depth  != nullptr) { s.sr_depth->Release();  s.sr_depth  = nullptr; }
         if (s.sr_nrout  != nullptr) { s.sr_nrout->Release();  s.sr_nrout  = nullptr; }
+        if (s.sr_p2     != nullptr) { s.sr_p2->Release();     s.sr_p2     = nullptr; }   // LR114
+        if (s.sr_mix    != nullptr) { s.sr_mix->Release();    s.sr_mix    = nullptr; }
+        if (s.rb_pso    != nullptr) { s.rb_pso->Release();    s.rb_pso    = nullptr; }
+        if (s.rb_rs     != nullptr) { s.rb_rs->Release();     s.rb_rs     = nullptr; }
         if (s.fov_out   != nullptr) { s.fov_out->Release();   s.fov_out   = nullptr; }   // FV1
         s.fov_first = true;
         if (s.sr_expose != nullptr) { s.sr_expose->Release(); s.sr_expose = nullptr; }
+    }
+
+    // LR114: FOVEATION WITH SCALING OFF. With Custom scale off there is no
+    // Super Resolution, so the blend pass (the rebuild shader, mode 3: the
+    // picture plus the region, soft-edged) and the full-size region texture
+    // are made here instead - foveation then runs at native resolution. They
+    // are the same objects SR makes and SR's release frees them; SR's rebuild
+    // releases and makes its own. Costs one full-size texture; nothing per
+    // frame unless foveation is on.
+    static bool stream_fov_native_create(stream_state &s, ID3D12Device *ndev)
+    {
+        if (s.sr_ready || ndev == nullptr || s.tex_in[0] == nullptr) return false;
+        if (s.rs_pso != nullptr && s.fov_out != nullptr && s.ds_heap != nullptr) return true;
+        const DXGI_FORMAT cfmt = s.tex_in[0]->GetDesc().Format;
+        if (s.fov_out == nullptr &&
+            FAILED(make_tex(ndev, s.width, s.height, cfmt, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                            D3D12_RESOURCE_STATE_UNORDERED_ACCESS, &s.fov_out)))
+        { s.fov_out = nullptr; return false; }
+        if (s.rs_pso == nullptr && !sr_build_reduce(s, ndev)) return false;
+        return s.rs_pso != nullptr && s.ds_heap != nullptr;
     }
 
     bool stream_sr_create(stream_state &s, ID3D12Device *ndev)
@@ -18012,6 +18180,20 @@ namespace
             hr = make_tex(ndev, s.sr_w, s.sr_h, cfmt,
                           D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
                           D3D12_RESOURCE_STATE_UNORDERED_ACCESS, &s.sr_nrout);
+        // LR114: pass 2 on the scaled region, and the soft-edged mix of passes 1
+        // and 2 (foveation + x2). Small (the scaled size); a failure only leaves
+        // that combination at one pass.
+        if (SUCCEEDED(hr))
+        {
+            if (FAILED(make_tex(ndev, s.sr_w, s.sr_h, cfmt, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                                D3D12_RESOURCE_STATE_UNORDERED_ACCESS, &s.sr_p2)) ||
+                FAILED(make_tex(ndev, s.sr_w, s.sr_h, cfmt, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                                D3D12_RESOURCE_STATE_UNORDERED_ACCESS, &s.sr_mix)))
+            {
+                if (s.sr_p2 != nullptr) { s.sr_p2->Release(); s.sr_p2 = nullptr; }
+                if (s.sr_mix != nullptr) { s.sr_mix->Release(); s.sr_mix = nullptr; }
+            }
+        }
         // FV1: full-size target for the centre rectangle's NR output. Made
         // always (one picture's worth of memory) so foveation can be switched
         // on live; a failure only leaves foveation unavailable.
@@ -18496,6 +18678,7 @@ namespace
         // a failure here leaves it off and never fails the arm.
         if (SUCCEEDED(h)) (void)mgpu::nr16::arm(ndev, s.width, s.height);
         (void)mgpu::tstab::mode();   // TC1: read its keys here, at arm - never in the per-frame path
+        (void)mgpu::nrreuse::interval();   // NE1: the same
         mgpu::cpuprof::init();       // CP1: the same
         if (SUCCEEDED(h) && mgpu::nr16::active() && s.passes != 1u)
             mgpu::diag::warn("[MGPU][R208] NRInput16=4 is set, but the FP16 path only runs with Passes=1 "
@@ -19380,6 +19563,121 @@ namespace sfdiag
         }
     }
 }
+// ---- NE2 (LR110): even delivery with NrInterval 2 or 3 ----
+// A reused frame is ready much sooner after its capture than a neural one (the
+// warp is short, NR is not). Handed on at once, every other real frame reached
+// frame generation - or the screen, with frame generation off - early: at 50
+// real fps, NR 10 ms and the warp 1 ms, gaps of 11 / 29 ms instead of 20 / 20.
+// Here, at the one point where every finished frame is handed on (after the
+// present gate, before fg_handoff / present_frame - the place this thread
+// already waits for frames), a reused frame waits until it is as old as the
+// average neural frame. Every real frame then leaves the neural card the same
+// time after capture; each frame generator does what it does with evenly
+// timed frames. LR109 held on the display thread instead (frame generation on
+// only); that hold is gone.
+// Guard rails: the hold ends when the NEXT game frame arrives (the game's
+// fence), and at least 1 ms before it is due on average, and after 30 ms -
+// so it never delays NR. Bridge thread only. Rules: nr_interval::level.
+namespace
+{
+mgpu::nr_interval::level g_ne2;
+unsigned long long g_ne2_last_cap = 0, g_ne2_prev_cap = 0;
+double g_ne2_gap = 0.0;   // game frame interval, ms (slow average)
+unsigned long long g_ne2_neural = 0, g_ne2_reused = 0, g_ne2_held = 0, g_ne2_cut = 0;
+double g_ne2_hold_sum = 0.0;
+ULONGLONG g_ne2_log_at = 0;
+HANDLE g_ne2_timer = nullptr, g_ne2_ev = nullptr;
+
+void ne2_report()
+{
+    const ULONGLONG now = GetTickCount64();
+    if (g_ne2_log_at == 0) { g_ne2_log_at = now; return; }
+    if (now - g_ne2_log_at < 30000ull) return;
+    g_ne2_log_at = now;
+    if (g_ne2_neural + g_ne2_reused == 0ull) return;
+    char nl[360];
+    snprintf(nl, sizeof nl, "[MGPU][NE2] last 30 s: %llu neural frames, handed on %.1f ms after capture on average; "
+             "%llu reused, %llu held by %.2f ms on average to match, %llu of those cut short by the next game frame "
+             "(game frame every %.1f ms, NrPaceHold=%d).",
+             g_ne2_neural, g_ne2.delay, g_ne2_reused, g_ne2_held,
+             g_ne2_held ? g_ne2_hold_sum / (double)g_ne2_held : 0.0, g_ne2_cut, g_ne2_gap,
+             mgpu::nrreuse::hold() ? 1 : 0);
+    mgpu::diag::info(nl);
+    g_ne2_neural = g_ne2_reused = g_ne2_held = g_ne2_cut = 0;
+    g_ne2_hold_sum = 0.0;
+}
+} // namespace
+
+void stream_pace_hold()
+{
+    stream_state &s = str();
+    const int kind = g_ne_kind.load(std::memory_order_relaxed);
+    const unsigned long long cap = g_lat_cap_qpc.load(std::memory_order_relaxed);
+    ID3D12Fence *f = nullptr;
+    UINT64 want = 0;
+    {
+        std::lock_guard<std::mutex> lk(s.cs);
+        if (!s.armed || s.summarised) return;
+        f = s.nfence;
+        want = (UINT64)(s.consumed + 1);
+    }
+    if (kind == 0)
+    {
+        if (g_ne2.n != 0u) g_ne2.reset();
+        g_ne2_last_cap = g_ne2_prev_cap = 0;
+        return;
+    }
+    // once per new frame (a frame that produced nothing keeps the old capture time)
+    if (cap == 0ull || cap == g_ne2_last_cap) return;
+    g_ne2_last_cap = cap;
+    LARGE_INTEGER fq{}, now{};
+    QueryPerformanceFrequency(&fq);
+    QueryPerformanceCounter(&now);
+    if (fq.QuadPart <= 0 || (unsigned long long)now.QuadPart <= cap) return;
+    const double qms = 1000.0 / (double)fq.QuadPart;
+    if (g_ne2_prev_cap != 0ull && cap > g_ne2_prev_cap)
+    {
+        const double gap = (double)(cap - g_ne2_prev_cap) * qms;
+        if (gap > 2.0 && gap < 100.0) g_ne2_gap = (g_ne2_gap <= 0.0) ? gap : g_ne2_gap + (gap - g_ne2_gap) * 0.125;
+    }
+    g_ne2_prev_cap = cap;
+    const double d = (double)((unsigned long long)now.QuadPart - cap) * qms;
+    ne2_report();
+    if (kind == 1) { g_ne2.neural(d); ++g_ne2_neural; return; }
+    ++g_ne2_reused;
+    if (!mgpu::nrreuse::hold() || f == nullptr || g_ne2_gap <= 0.0) return;
+    // LR116: end at least 1 ms before the NEXT frame reaches the bridge - one
+    // frame interval after the bridge started on this one - and within 30 ms.
+    // (LR110-LR115 counted from the game's capture: with a pipeline several
+    // frames deep that deadline had always passed, and nothing was ever held.)
+    const unsigned long long t0 = g_ne_t0.load(std::memory_order_relaxed);
+    const double since_start = (t0 != 0ull && (unsigned long long)now.QuadPart >= t0)
+                                   ? (double)((unsigned long long)now.QuadPart - t0) * qms : g_ne2_gap;
+    const double lim = mgpu::nr_interval::hold_limit(g_ne2_gap, since_start);
+    const double h = g_ne2.hold(d, lim);
+    if (h <= 0.0) return;
+    if (f->GetCompletedValue() >= want) { ++g_ne2_cut; return; }   // the next frame is already here
+    if (g_ne2_timer == nullptr)
+    {
+        g_ne2_timer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+        if (g_ne2_timer == nullptr) g_ne2_timer = CreateWaitableTimerW(nullptr, TRUE, nullptr);
+    }
+    if (g_ne2_ev == nullptr) g_ne2_ev = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (g_ne2_timer == nullptr || g_ne2_ev == nullptr) return;
+    LARGE_INTEGER due{};
+    due.QuadPart = -(LONGLONG)(h * 10000.0);
+    if (!SetWaitableTimer(g_ne2_timer, &due, 0, nullptr, nullptr, FALSE)) return;
+    ResetEvent(g_ne2_ev);
+    if (FAILED(f->SetEventOnCompletion(want, g_ne2_ev))) { CancelWaitableTimer(g_ne2_timer); return; }
+    const HANDLE hs[2] = { g_ne2_timer, g_ne2_ev };
+    const DWORD wr = WaitForMultipleObjects(2, hs, FALSE, 40);
+    if (wr == WAIT_OBJECT_0 + 1) { CancelWaitableTimer(g_ne2_timer); ++g_ne2_cut; }
+    LARGE_INTEGER t1{};
+    QueryPerformanceCounter(&t1);
+    g_ne2_hold_sum += (double)(t1.QuadPart - now.QuadPart) * qms;
+    ++g_ne2_held;
+}
+
 bool stream_present_gate(unsigned long timeout_ms)
 {
     stream_state &s = str();
@@ -20982,7 +21280,15 @@ int  ui_rs_up()               { return g_rs_up.load(); }
 void ui_set_rs_up(int v)      { if (v < 0 || v > 2) v = 0; g_rs_up.store(v); (void)ui_ini_write("SRUpFilter", v); }
 // FV1: foveation, live.
 int  ui_fov_mode()            { return g_fov_on.load(); }
-void ui_set_fov_mode(int m)   { if (m < 0 || m > 3) m = 0; g_fov_on.store(m); (void)ui_ini_write("FovNR", m); }
+void ui_set_fov_mode(int m)   { if (m < 0 || m > 4) m = 0; g_fov_on.store(m); (void)ui_ini_write("FovNR", m); }
+// LR112: region only (FovNR=4), the area slider, and the region's coverage.
+int  ui_fov_shape()           { return g_fov_shape.load(); }
+void ui_set_fov_shape(int v)  { v = v ? 1 : 0; g_fov_shape.store(v); (void)ui_ini_write("FovShape", v); }
+int  ui_fov_area()            { return g_fov_area.load(); }
+void ui_set_fov_area(int v)   { if (v < 0) v = 0; if (v > 100) v = 100; g_fov_area.store(v); (void)ui_ini_write("FovArea", v); }
+int  ui_fov_ofeather()        { return g_fov_ofeather.load(); }
+void ui_set_fov_ofeather(int v){ if (v < 0) v = 0; if (v > 50) v = 50; g_fov_ofeather.store(v); (void)ui_ini_write("FovOnlyFeather", v); }
+int  ui_fov_cov_x10()         { return g_fov_cov.load(); }
 int  ui_fov_band()            { return g_fov_band.load(); }
 void ui_set_fov_band(int v)   { if (v < 30) v = 30; if (v > 90) v = 90; g_fov_band.store(v); (void)ui_ini_write("FovBand", v); }
 int  ui_fov_bpos()            { return g_fov_bpos.load(); }
@@ -22391,6 +22697,9 @@ static std::condition_variable g_fgp_cv;
 static fg_job g_fgp_job;
 static bool g_fgp_has = false, g_fgp_stop = false;
 static std::atomic<bool> g_fgp_failed{false};
+// LR111: the present thread's id while it runs (0 = none) - fg_present_stop
+// checks it BEFORE taking any lock: the thread may only ask to be stopped.
+static std::atomic<DWORD> g_fgp_tid{0};
 // A pointer, never a static std::thread: a joinable static thread object
 // destroyed at DLL unload calls std::terminate.
 static std::thread *g_fgp_thread = nullptr;
@@ -22696,6 +23005,10 @@ static void fd_report()
 
 static void fg_present_thread_main()
 {
+    // LR111: known as the present thread for as long as this function runs.
+    g_fgp_tid.store(GetCurrentThreadId(), std::memory_order_release);
+    struct tid_clear { ~tid_clear() { g_fgp_tid.store(0, std::memory_order_release); } } tid_guard;
+
     // DMF5: the FGGlobalPace experiment (PERF1, one fixed output clock across
     // pairs) was retired - measured (518462e3) 208-303 clock rebases per 30 s at
     // 180-200 fps targets and more flashing than without it - and its code was
@@ -23060,6 +23373,28 @@ static std::mutex g_fgp_stop_mx;
 
 void fg_present_stop()
 {
+    // LR111: THE CALLING CONTRACT, enforced. The present thread never runs its
+    // own stop: it cannot join itself, the tail below resets state it is still
+    // using, and if a stop by the bridge thread were already joining it, taking
+    // g_fgp_stop_mx here would deadlock both. So - before any lock - the
+    // present thread may only ASK: the stop flag ends its loop, and the failure
+    // flag makes the bridge thread's next hand-over end the stream, whose
+    // teardown runs this function properly, from the owner. (No caller does
+    // this today; LR110 detached the thread and ran the whole tail instead.)
+    if (mgpu::thlife::who_stops(g_fgp_tid.load(std::memory_order_acquire) == GetCurrentThreadId()) ==
+        mgpu::thlife::stopper::self)
+    {
+        {
+            std::lock_guard<std::mutex> lk(g_fgp_mx);
+            g_fgp_stop = true;
+        }
+        g_fgp_failed.store(true, std::memory_order_relaxed);
+        static std::atomic<bool> said{false};
+        if (!said.exchange(true))
+            mgpu::diag::error("[MGPU][FG2] fg_present_stop was called on the present thread itself - it only asks to "
+                              "stop; the bridge thread ends the stream and stops it (LR111).");
+        return;
+    }
     std::lock_guard<std::mutex> owner(g_fgp_stop_mx);   // LR104: single owner of the whole teardown
     // LR100: the thread pointer is TAKEN under the lock and the state set to
     // stopping, so a hand-over cannot start or reach a thread being joined.
@@ -23077,9 +23412,20 @@ void fg_present_stop()
     bool joined = false;
     if (t != nullptr)
     {
-        // Never join from the present thread itself (resource_deadlock_would_occur).
+        // LR111: the present thread never gets here (refused above), so this
+        // join is never a self-join. Defensive only: should the ids ever
+        // disagree, the thread is detached (a joinable std::thread must not be
+        // deleted), the slot stays "stopping" (no second thread), and the
+        // tail below - which resets state that thread uses - is NOT run.
         if (t->joinable() && t->get_id() != std::this_thread::get_id()) { t->join(); joined = true; }
-        else if (t->joinable()) t->detach();   // cannot happen today; then FG stays off (stopping)
+        else if (t->joinable())
+        {
+            t->detach();
+            delete t;
+            mgpu::diag::error("[MGPU][FG2] fg_present_stop: the present thread could not be joined - frame generation "
+                              "stays off for this run, its state is left as it is (LR111).");
+            return;   // stop_done never runs: the slot stays stopping
+        }
         else joined = true;
         delete t;
     }
@@ -23473,7 +23819,7 @@ void ui_set_neural(bool on)
         // nr_ok is NOT cleared: the feature handles stay alive so this can be
         // switched back without a 400 ms stall. The consume loop tests `neural`.
         s.neural = on;
-        if (on) { s.nr_first = true; s.fov_first = true; }   // NO1: no stale history from before the pause
+        if (on) { s.nr_first = true; s.fov_first = true; s.ne.reset(); }   // NO1: no stale history from before the pause; NE1
         ++s.intensity_edits;
     }
     char l[260];
@@ -23814,7 +24160,10 @@ void stream_request()
             g_rs_recon.store(ini_read_sr_int("SRRecon", 1, 0, 1));          // RS1
             g_rs_down.store(ini_read_sr_int("SRDownFilter", 0, 0, 2));
             g_rs_up.store(ini_read_sr_int("SRUpFilter", 0, 0, 2));
-            g_fov_on.store(ini_read_sr_int("FovNR", 0, 0, 3));          // FV1/FV2, 3 = FV4 centre 2nd pass
+            g_fov_on.store(ini_read_sr_int("FovNR", 0, 0, 4));          // FV1/FV2, 3 = FV4 centre 2nd pass, 4 = region only (LR112)
+            g_fov_shape.store(ini_read_sr_int("FovShape", 0, 0, 1));    // LR112
+            g_fov_area.store(ini_read_sr_int("FovArea", 0, 0, 100));    // LR112
+            g_fov_ofeather.store(ini_read_sr_int("FovOnlyFeather", 40, 0, 50));   // LR112
             g_fov_band.store(ini_read_sr_int("FovBand", 50, 30, 90));
             g_fov_bpos.store(ini_read_sr_int("FovBandPos", 50, 0, 100));   // FV3
             g_fov_fullw.store(ini_read_sr_int("FovFullWidth", 0, 0, 1));
@@ -23829,12 +24178,14 @@ void stream_request()
             mgpu::scaler::set_mas_motion(ini_read_sr_int("ScalerMASMotion", 30, 0, 100));
             mgpu::scaler::set_half(ini_read_sr_int("ScalerHalf", 0, 0, 1));            // NH1
 
-            if (s.sr_on != 0u && s.passes != 1u)
+            if (s.sr_on != 0u && !mgpu::fov::sr_allows(s.passes, g_fov_on.load()))   // LR113: x2 + foveation allowed
             {
                 mgpu::diag::error("[MGPU][C2-SR] SRUpscale=1 REFUSES Passes above 1. The "
                                   "intermediate passes ping-pong in the display-extent pair "
                                   "while the first and last work at the render extent, which "
-                                  "would mix two resolutions in one chain. SRUpscale off.");
+                                  "would mix two resolutions in one chain. SRUpscale off. (x2 with "
+                                  "Foveation Centre / Band is allowed: the chain runs one pass and "
+                                  "the second pass covers the region - LR113.)");
                 s.sr_on = 0u;
             }
         }
@@ -27156,6 +27507,15 @@ void stream_on_finish_effects(void *cmd_list_v, void *cmd_queue_v,
                         if (s.gb_heap != nullptr) { s.gb_heap->Release(); s.gb_heap = nullptr; }
                         if (s.gb_read != nullptr) { s.gb_read->Release(); s.gb_read = nullptr; }
                     }
+                    // LR112 (FV6): the region pass's own two marks; optional.
+                    D3D12_QUERY_HEAP_DESC fq2{};
+                    fq2.Type = D3D12_QUERY_HEAP_TYPE_TIMESTAMP; fq2.Count = 2; fq2.NodeMask = 0;
+                    if (FAILED(ndev->CreateQueryHeap(&fq2, IID_PPV_ARGS(&s.fv_qh))) ||
+                        FAILED(make_buf(ndev, 16, D3D12_HEAP_TYPE_READBACK, &s.fv_qread)))
+                    {
+                        if (s.fv_qh != nullptr) { s.fv_qh->Release(); s.fv_qh = nullptr; }
+                        if (s.fv_qread != nullptr) { s.fv_qread->Release(); s.fv_qread = nullptr; }
+                    }
                 }
                 for (UINT i = 0; i + 1 < stream_state::TS_MARKS; ++i) s.ts_min[i] = 1e30;
                 for (UINT q = 0; q < stream_state::TS_SEGS; ++q) s.ts_seg_min[q] = 1e30;   // D5b
@@ -28609,6 +28969,18 @@ static void seal_consume(stream_state &s, unsigned long long f, unsigned slot,
                         }
                     }
                     gb_note_unpack((double)(tv[1] - tv[0]) * k, u4);
+                    if (s.fv_was && s.fv_qread != nullptr)   // LR112 (FV6): the region pass alone
+                    {
+                        const UINT64 *fv = nullptr;
+                        D3D12_RANGE fr2{0, 16};
+                        if (SUCCEEDED(s.fv_qread->Map(0, &fr2, (void **)&fv)) && fv != nullptr)
+                        {
+                            if (fv[1] >= fv[0] && fv[0] >= tv[0] && fv[1] <= tv[stream_state::TS_MARKS - 1])
+                                fv_note((double)(fv[1] - fv[0]) * k, s.fv_was_mode);
+                            D3D12_RANGE none{0, 0};
+                            s.fv_qread->Unmap(0, &none);
+                        }
+                    }
                     if (s.gb_sr_was && s.gb_read != nullptr)
                     {
                         const UINT64 *gv = nullptr;
@@ -30121,7 +30493,7 @@ static bool rs_poll(stream_state &s, std::unique_lock<std::mutex> &lk)
         s.mvec_scale_y = (float)s.rs_px_gy * ((float)s.height / (float)s.mvec_h);
         s.mvec_dirty = true;
     }
-    s.nr_first = true; s.fov_first = true; s.sr_first = true;   // fresh histories, as NO1 / HL3 do
+    s.nr_first = true; s.fov_first = true; s.sr_first = true; s.ne.reset();   /* NE1 */   // fresh histories, as NO1 / HL3 do
     ++s.rs_count;
     s.rc1_windows = 0;
     if (tex_ok) { if (!s.rs_broken) g_rc_on.store(false); }
@@ -30162,6 +30534,8 @@ static bool rs_poll(stream_state &s, std::unique_lock<std::mutex> &lk)
 
 void stream_poll()
 {
+    LARGE_INTEGER ne_t0q{};   // LR116: when the bridge started on this frame (the NE2 hold's deadline counts from here)
+    QueryPerformanceCounter(&ne_t0q);
     {   // SL1: write panel settings that have stood still for 400 ms
         static ULONGLONG last_fl = 0;
         const ULONGLONG nfl = GetTickCount64();
@@ -30423,6 +30797,7 @@ void stream_poll()
             mgpu::diag::info("[MGPU][C2-SR] rebuild step 4: creating - IF THIS IS THE LAST "
                              "LINE, IT DIED IN NGX");
             const bool rok = (rdev != nullptr) && stream_sr_create(s, rdev);
+            if (!rok && rdev != nullptr) (void)stream_fov_native_create(s, rdev);   // LR114: foveation at native again
             ++s.sr_rebuild_n;
             s.sr_rebuild_last_ok = rok ? 1 : 0;
             // Fork: FP16 follows NR's extent; the drain above means the GPU is
@@ -30574,6 +30949,11 @@ void stream_poll()
             else
                 (void)mgpu::nr16::resize(s.sr_w, s.sr_h);   // fork: FP16 at the SR size (nothing on the GPU yet)
         }
+        // LR114: no Super Resolution - foveation's blend pass at native resolution.
+        if (s.nr_ok && !s.sr_ready && ndev != nullptr)
+            mgpu::diag::info(stream_fov_native_create(s, ndev)
+                             ? "[MGPU][FV7] foveation is available at native resolution (Custom scale off)."
+                             : "[MGPU][FV7] foveation at native resolution could not be prepared - it stays off this run.");
 
         // Phase 1 arms here, not at stream_request: the calibration needs the
         // neural stage up and the geometry carried across by a seal, and this
@@ -30974,6 +31354,7 @@ void stream_poll()
             g_gt_nrq.store(s.nq, std::memory_order_relaxed);   // DR8
             s.ac_ts_mask = 0; s.ac_ts_resolved = false;   // AC3: a fresh list carries no AMD marks yet
             s.gb_sr_marked = false; s.gb_u_marked = 0; s.gb_x_marked = 0; s.nb_rec_scale = -1;   // GB1 / GB4 / NB1 / NB3
+            s.fv_marked = false;   // LR112
             if (s.ts_ok) s.nl->EndQuery(s.tsheap, D3D12_QUERY_TYPE_TIMESTAMP, 0);
 
             s.nl->CopyBufferRegion(s.nseal, (UINT64)slot * SEAL_STRIDE,
@@ -31617,6 +31998,53 @@ void stream_poll()
                 s.nr_last_eval_fi = gnow;   // B1: game frames, see above
                 const float mv_el = (float)mv_elapsed;
 
+                // ---- NE1: neural on 1 of every N frames (NrInterval) ----
+                //
+                // At NrInterval=1 (the default) nothing below changes: ne_reuse is
+                // false, nr_run == nr_on and mv_el_nr == mv_el, so every line that
+                // now reads them does exactly what it did. Above 1, a frame either
+                // runs NR as usual - its vectors then span the game frames since
+                // NR LAST ran (NR's, SR's and TC1's history are that old) - or
+                // skips every NR/SR/rebuild pass and shows the kept neural frame
+                // warped to this frame (nrreuse.cpp). Which: nr_interval::decide.
+                // Frame generation, the HUD and the present see a normal frame.
+                const int ne_n = mgpu::nrreuse::interval();
+                bool ne_reuse = false;
+                float mv_el_nr = mv_el;
+                ID3D12Resource *const ne_target = s.sr_ready ? s.tex_out
+                                                             : ((s.passes % 2u == 1u) ? s.tex_out : s.tex_pong);
+                const bool ne_mv = s.mvec_mode == 3 && s.tex_mvec_r[ii] != nullptr && s.mvec_bytes2 != 0 && fr_mvec;
+                if (ne_n > 1)
+                {
+                    // NR / SR / TC1 history is the last GOOD neural frame (LR108).
+                    mv_el_nr = (float)s.ne.span(gnow);
+                    mgpu::nr_interval::in ci;
+                    ci.interval = ne_n;
+                    ci.nr_on = nr_on;
+                    ci.plain_path = !s.profile && s.present_mode == 0;
+                    ci.mv_ok = ne_mv;
+                    // LR108: the GPU copy must be the frame the controller accepted.
+                    ci.hist_ok = s.ne.kept_fi != 0ull && mgpu::nrreuse::kept_frame() == s.ne.kept_fi &&
+                                 mgpu::nrreuse::ready(ne_target);
+                    const bool tf = mgpu::nrreuse::take_fresh();   // always taken: one request, one fresh frame
+                    ci.fresh = s.ne.fresh || s.nr_first || tf;
+                    ci.reused_since_nr = s.ne.reused;
+                    ci.age = s.ne.age(gnow);
+                    const mgpu::nr_interval::why nw = mgpu::nr_interval::decide(ci);
+                    ne_reuse = nw == mgpu::nr_interval::why::reuse;
+                    if (ne_reuse) mv_el_nr = (float)ci.age;   // the warp spans back to the kept frame
+                    mgpu::nrreuse::note(nw);
+                }
+                else if (s.ne.kept_fi != 0ull || s.ne.last_nr_fi != 0ull || s.ne.reused != 0u)
+                {
+                    s.ne.reset();
+                    mgpu::nrreuse::note(mgpu::nr_interval::why::every);
+                }
+                bool ne_stage_fail = false;   // LR108: SR or the foveated pass failed on this neural frame
+                bool ne_warp_ok = false;      // LR108: the warp ran on this reused frame
+                bool ne_kept = false;         // LR108: this neural frame was copied for reuse
+                const bool nr_run = nr_on && !ne_reuse;   // NE1: NR records its passes this frame
+
                 // ---- R102: the evaluated extent ----
                 //
                 // Computed here rather than at arm because s.width and s.height
@@ -31716,7 +32144,45 @@ void stream_poll()
                         s.dr_w = dw; s.dr_h = dh;
                     }
                 }
-                if (s.sr_ready && nr_on)   // NO1: no reduce with the neural stage off
+                // FV1/FV2/LR112: is foveation running this frame, and is it region only?
+                // (Planned before the reduce: FovNR=4 has no reduced pass at all.)
+                const int fv_mode = g_fov_on.load(std::memory_order_relaxed);
+                // LR113: Foveation (panel: Off / Centre / Band = FovNR 0 / 4) and
+                // Passes - x1 region only, x2 = the region gets the second pass.
+                // np: the passes of the whole-picture chain (one, with x2 + foveation).
+                // LR114: foveation follows the global scale - with Custom scale every
+                // pass (the region's too) runs in the scaled picture; without it, at
+                // native resolution (FovNR=4 only; FovNR 1-3 need Custom scale as before).
+                const bool fv_ready = fv_mode != 0 && nr_run && s.rs_pso != nullptr && s.ds_heap != nullptr &&
+                                      s.fov_out != nullptr && s.nr_handle[1] != nullptr &&
+                                      (s.sr_ready ? g_rs_recon.load(std::memory_order_relaxed) == 1 : fv_mode == 4);
+                // Not ready: the chain runs as without foveation - except with Custom
+                // scale, where x2 + FovNR=4 was let through SR's start-up check and
+                // the chain must stay ONE pass (two would mix the two sizes).
+                const mgpu::fov::plan_t fvp = mgpu::fov::plan((fv_ready || (fv_mode == 4 && s.sr_ready)) ? fv_mode : 0,
+                                                              s.passes, s.sr_ready);
+                const unsigned np = fvp.base_passes;
+                const bool fv_plan = fv_ready && np == 1u;
+                // LR112: FovNR=4 - ONLY the region is neural rendered (at full
+                // resolution); no reduce, no reduced NR pass, and the rebuild adds
+                // no NR change outside the region: the edges are the game's picture.
+                // LR114, the four cases:
+                //  fv_rsc  scaled, x1: the scaled pass runs on the region (+ margin) only,
+                //          the rebuild applies NR's change inside the region only;
+                //  fv_r2s  scaled, x2: pass 1 on the whole scaled picture, pass 2 on its
+                //          region, mixed with the soft edge, then the usual rebuild;
+                //  fv_only native, x1: the region at native resolution over the game frame;
+                //  fv_n2   native, x2: pass 1 native, pass 2 on the region over it.
+                const bool fv_rsc  = fv_plan && s.sr_ready && fvp.region_only;
+                const bool fv_r2s  = fv_plan && s.sr_ready && fvp.region_2nd &&
+                                     s.sr_p2 != nullptr && s.sr_mix != nullptr && s.rb_pso != nullptr && s.rb_rs != nullptr;
+                const bool fv_only = fv_plan && !s.sr_ready && fvp.region_only;
+                const bool fv_n2   = fv_plan && !s.sr_ready && fvp.region_2nd;
+                const bool fv_two  = fv_r2s || fv_n2;   // the 2nd NR feature runs the region as pass 2
+                // LR117: from neural frames only - a reused frame (NrInterval 2/3) runs no
+                // foveation and used to reset this, so FV6 said "no foveated region".
+                if (nr_run) g_fov_kind.store(fv_rsc ? 1 : fv_r2s ? 2 : fv_only ? 3 : fv_n2 ? 4 : 0, std::memory_order_relaxed);
+                if (s.sr_ready && nr_run && !fv_only)   // NO1: no reduce with the neural stage off; NE1: nor on a reused frame; LR112: nor region only
                 {
                     ew = s.dr_w; eh = s.dr_h;
 
@@ -31751,45 +32217,36 @@ void stream_poll()
                 // ABOVE the band plus the soft edge, so its subrect is cut to
                 // that and the part of the picture the band covers is not
                 // evaluated twice.
-                const int fv_mode = g_fov_on.load(std::memory_order_relaxed);
-                const bool fv_plan = fv_mode != 0 && nr_on && s.sr_ready && s.rs_pso != nullptr &&
-                                     g_rs_recon.load(std::memory_order_relaxed) == 1 &&
-                                     s.passes == 1u && s.fov_out != nullptr && s.nr_handle[1] != nullptr;
                 UINT pcx = 0, pcy = 0, pcw = 0, pch = 0, base_h = 0;
+                UINT rsx = 0, rsy = 0, rsw = 0, rsh = 0;   // LR114: the region in the scaled picture (+ a margin)
+                UINT mex0 = 0, mey0 = 0, mex1 = 0, mey1 = 0;   // LR114: the same without the margin (the mix's soft edge)
                 // FV3: what the eye looks at closely is set by the field of
                 // view, not by the monitor's width - an ultrawide's extra width
                 // is periphery. So the full-resolution area is never wider
                 // than 16:9 of the picture's height: identical to before on a
                 // 16:9 (or narrower) picture, centred with reduced sides on
-                // 21:9 / 32:9.
-                const UINT w169 = (UINT)(((unsigned long long)s.height * 16ull) / 9ull) & ~7u;
+                // 21:9 / 32:9. LR112: the rule lives in fov_region.hpp (tested:
+                // with FovArea=0 every FovNR 1-3 rectangle is the old one).
                 if (fv_plan)
                 {
-                    if (fv_mode == 2)
+                    mgpu::fov::settings fs;
+                    fs.mode = fv_mode;
+                    fs.shape = g_fov_shape.load(std::memory_order_relaxed);
+                    fs.pct = (unsigned)g_fov_pct.load(std::memory_order_relaxed);
+                    fs.band = (unsigned)g_fov_band.load(std::memory_order_relaxed);
+                    fs.bpos = (unsigned)g_fov_bpos.load(std::memory_order_relaxed);
+                    fs.fullw = g_fov_fullw.load(std::memory_order_relaxed) != 0;
+                    fs.area = (unsigned)g_fov_area.load(std::memory_order_relaxed);
+                    const mgpu::fov::rect fr = mgpu::fov::place(s.width, s.height, fs);
+                    pcx = fr.x; pcy = fr.y; pcw = fr.w; pch = fr.h;
+                    if (fv_rsc || fv_r2s)   // LR114: where that is in the scaled picture this frame runs at
                     {
-                        const unsigned bp = (unsigned)g_fov_band.load(std::memory_order_relaxed);
-                        pcw = s.width;
-                        if (g_fov_fullw.load(std::memory_order_relaxed) == 0 && w169 >= 64u && w169 < pcw) pcw = w169;
-                        pch = (UINT)(((unsigned long long)s.height * bp) / 100ull) & ~7u;
-                        if (pch < 64u) pch = 64u;
-                        if (pch > s.height) pch = s.height;
-                        pcx = ((s.width - pcw) / 2u) & ~1u;
-                        const unsigned pos = (unsigned)g_fov_bpos.load(std::memory_order_relaxed);
-                        pcy = (UINT)(((unsigned long long)(s.height - pch) * pos) / 100ull) & ~1u;
+                        const mgpu::fov::rect rr = mgpu::fov::to_reduced(fr, s.width, s.height, s.dr_w, s.dr_h, 16u);
+                        rsx = rr.x; rsy = rr.y; rsw = rr.w; rsh = rr.h;
+                        const mgpu::fov::rect ex = mgpu::fov::to_reduced(fr, s.width, s.height, s.dr_w, s.dr_h, 0u);
+                        mex0 = ex.x; mey0 = ex.y; mex1 = ex.x + ex.w; mey1 = ex.y + ex.h;   // the mix's region (no margin)
                     }
-                    else
-                    {
-                        const unsigned pct = (unsigned)g_fov_pct.load(std::memory_order_relaxed);
-                        pcw = (UINT)(((unsigned long long)s.width  * pct) / 100ull) & ~7u;
-                        pch = (UINT)(((unsigned long long)s.height * pct) / 100ull) & ~7u;
-                        if (pcw < 64u) pcw = 64u;
-                        if (pch < 64u) pch = 64u;
-                        if (pcw > s.width) pcw = s.width;
-                        if (pch > s.height) pch = s.height;
-                        if ((unsigned long long)pcw * 9ull > (unsigned long long)pch * 16ull)   // FV3: never wider than 16:9
-                            pcw = (UINT)(((unsigned long long)pch * 16ull / 9ull) & ~7ull);
-                        pcx = ((s.width - pcw) / 2u) & ~1u; pcy = ((s.height - pch) / 2u) & ~1u;
-                    }
+                    g_fov_cov.store((int)mgpu::fov::coverage_x10(s.width, s.height, fr), std::memory_order_relaxed);
                     // The base pass can skip the band only when the band takes
                     // the whole width and reaches the bottom (FV2's case): then
                     // everything below its top edge is the band's.
@@ -31806,6 +32263,18 @@ void stream_poll()
                         if (bh < s.dr_h) base_h = bh;
                     }
                 }
+                // LR114: the base pass's history is of the area it evaluates - a new
+                // scaled region (moved, resized, dynamic resolution, on / off) restarts it.
+                if (nr_run)   // only frames that neural render (a reused frame says nothing)
+                {
+                    const UINT key[5] = { fv_rsc ? 1u : fv_r2s ? 2u : 0u, rsx, rsy, rsw, rsh };
+                    if (memcmp(key, s.fov_rsc_key, sizeof key) != 0)
+                    {
+                        if (s.fov_rsc_key[0] != 0u || key[0] != 0u)
+                        { s.fov_base_reset = true; s.fov_first = true; s.fov_rsc_said = false; }
+                        memcpy(s.fov_rsc_key, key, sizeof key);
+                    }
+                }
                 if (base_h != 0u)
                 {
                     eh = base_h;
@@ -31815,7 +32284,7 @@ void stream_poll()
 
                 bool final_pass_ok = false;
                 bool tc_nr_reset = false;   // TC1: NR reset its own history this frame
-                for (unsigned pi = 0; nr_on && pi < s.passes; ++pi)   // NO1
+                for (unsigned pi = 0; nr_run && !fv_only && pi < np; ++pi)   // NO1; NE1: not on a reused frame; LR112: not region only; LR113: np
                 {
                     ID3D12Resource *src = (pi == 0)
                                             ? s.tex_in[ii]
@@ -31829,7 +32298,7 @@ void stream_poll()
                     if (s.sr_ready)
                     {
                         if (pi == 0)             src = s.sr_color[ii];
-                        if (pi + 1u >= s.passes) dst = s.sr_nrout;
+                        if (pi + 1u >= np) dst = s.sr_nrout;   // LR113: np (x2 + foveation: one pass here)
                     }
 
                     // STATE, not just a UAV barrier. Pass 1's input (tex_in) is
@@ -31853,7 +32322,7 @@ void stream_poll()
                     // With SR on, NR's whole world is the reduced frame (ew/eh =
                     // sr_w/sr_h, src = sr_color, dst = sr_nrout) and the FP16 pair
                     // is sized to it; fits() refuses any frame of another size.
-                    const bool nr16_on = (pi == 0u && s.passes == 1u && mgpu::nr16::active() &&
+                    const bool nr16_on = (pi == 0u && np == 1u && mgpu::nr16::active() &&
                                           (s.sr_ready || (ew == s.width && eh == s.height)) &&
                                           mgpu::nr16::fits(ew, eh));
                     ID3D12Resource *nr_color = src, *nr_output = dst;
@@ -31900,8 +32369,8 @@ void stream_poll()
                         // a consumer that never falls behind this multiplies by
                         // 1.0 and the evaluate is byte-identical to R83's.
                         mgpu::calibrator::override_scale(s.mvec_scale_x, s.mvec_scale_y);   // R105
-                        s.nr_params->Set("DLSSNR.MVecScaleX", s.mvec_scale_x * mv_el);
-                        s.nr_params->Set("DLSSNR.MVecScaleY", s.mvec_scale_y * mv_el);
+                        s.nr_params->Set("DLSSNR.MVecScaleX", s.mvec_scale_x * mv_el_nr);   // NE1: == mv_el at NrInterval 1
+                        s.nr_params->Set("DLSSNR.MVecScaleY", s.mvec_scale_y * mv_el_nr);
                         mgpu::calibrator::apply_jitter_offset(s.nr_params, s.mvec_scale_x, s.mvec_scale_y);   // R104
                         s.nr_params->Set("DLSSNR.MVecSubrectBaseX", 0u);
                         s.nr_params->Set("DLSSNR.MVecSubrectBaseY", 0u);
@@ -31967,6 +32436,49 @@ void stream_poll()
                         s.nr_params->Set("DLSSNR.Depth", (ID3D12Resource *)nullptr);
                         if (pi == 0) ++s.depth_skipped;
                     }
+                    // LR114: Scaling On - the base evaluate covers only the region (+ margin)
+                    // of the scaled picture; motion and depth the same share of their own.
+                    if (fv_rsc && pi == 0u && rsw != 0u && rsh != 0u && s.dr_w != 0u && s.dr_h != 0u)
+                    {
+                        s.nr_params->Set("DLSSNR.ColorSubrectBaseX", (unsigned int)rsx);
+                        s.nr_params->Set("DLSSNR.ColorSubrectBaseY", (unsigned int)rsy);
+                        s.nr_params->Set("DLSSNR.ColorSubrectWidth",  (unsigned int)rsw);
+                        s.nr_params->Set("DLSSNR.ColorSubrectHeight", (unsigned int)rsh);
+                        s.nr_params->Set("DLSSNR.OutputSubrectBaseX", (unsigned int)rsx);
+                        s.nr_params->Set("DLSSNR.OutputSubrectBaseY", (unsigned int)rsy);
+                        s.nr_params->Set("DLSSNR.OutputSubrectWidth",  (unsigned int)rsw);
+                        s.nr_params->Set("DLSSNR.OutputSubrectHeight", (unsigned int)rsh);
+                        auto sub = [&](const char *kb, UINT bw, UINT bh)
+                        {
+                            char k[64];
+                            snprintf(k, sizeof k, "DLSSNR.%sSubrectBaseX", kb);
+                            s.nr_params->Set(k, (unsigned int)((unsigned long long)rsx * bw / s.dr_w));
+                            snprintf(k, sizeof k, "DLSSNR.%sSubrectBaseY", kb);
+                            s.nr_params->Set(k, (unsigned int)((unsigned long long)rsy * bh / s.dr_h));
+                            snprintf(k, sizeof k, "DLSSNR.%sSubrectWidth", kb);
+                            s.nr_params->Set(k, (unsigned int)((unsigned long long)rsw * bw / s.dr_w));
+                            snprintf(k, sizeof k, "DLSSNR.%sSubrectHeight", kb);
+                            s.nr_params->Set(k, (unsigned int)((unsigned long long)rsh * bh / s.dr_h));
+                        };
+                        if (s.mvec_mode == 3 && s.tex_mvec_r[ii] != nullptr && s.mvec_bytes2 != 0 && fr_mvec)
+                            sub("MVec", s.mvec_w, s.mvec_h);
+                        else if (s.mvec_mode != 0 && s.mvec_mode != 3 && s.tex_mvec != nullptr)
+                            sub("MVec", s.width, s.height);
+                        if (s.depth_mode == 1 && s.tex_depth[ii] != nullptr && fr_depth)
+                            sub("Depth", s.depth_w, s.depth_h);
+                        if (!s.fov_rsc_said)
+                        {
+                            s.fov_rsc_said = true;
+                            char fl[400];
+                            snprintf(fl, sizeof fl, "[MGPU][FV5] foveation REGION ONLY at the Resolution scale (x1): %s %ux%u at %u,%u "
+                                     "(%.1f%% of the %ux%u picture) neural rendered from the scaled picture - %ux%u at %u,%u of "
+                                     "%ux%u, incl. a 16 px margin; the rest is the game's own picture, soft edge %d%%.",
+                                     mgpu::fov::is_band(fv_mode, g_fov_shape.load()) ? "band" : "centre box", pcw, pch, pcx, pcy,
+                                     (double)g_fov_cov.load() / 10.0, s.width, s.height, rsw, rsh, rsx, rsy, s.dr_w, s.dr_h,
+                                     g_fov_ofeather.load());
+                            mgpu::diag::info(fl);
+                        }
+                    }
                     // FV2: the base evaluate covers only the top strip of R; motion
                     // and depth are cut to the same share of their own heights.
                     if (base_h != 0u && s.dr_h != 0u)
@@ -32018,6 +32530,7 @@ void stream_poll()
                     else if (s.pass_reset == 1 && pi > 0) rst = 1u;
                     if (pi == 0u && mgpu::nr16::take_reset()) rst = 1u;   // R208: history from the other format is not reused
                     if (pi == 0u && s.fov_base_reset) { rst = 1u; s.fov_base_reset = false; }   // FV2: base extent changed
+                    if (pi == 1u && s.fov_p2_reset) { rst = 1u; s.fov_p2_reset = false; }        // LR113: handle 2 ran the region
                     s.nr_params->Set("DLSSNR.Reset", rst);
                     if (pi == 0u && rst != 0u) tc_nr_reset = true;   // TC1
 
@@ -32028,7 +32541,7 @@ void stream_poll()
                     ++s.nr_evals;
                     s.nr_last_result = (unsigned)er;                    // ST1
                     if (er != NVSDK_NGX_Result_Success) s.nr_last_fail = (unsigned)er;
-                    if (pi + 1u >= s.passes)
+                    if (pi + 1u >= np)   // LR113
                         final_pass_ok = (er == NVSDK_NGX_Result_Success);
                     if (er != NVSDK_NGX_Result_Success)
                     {
@@ -32052,8 +32565,16 @@ void stream_poll()
                                 D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
                 }
                 s.nr_first = false;
+                // LR112: region only - the base pass did not run; the region pass
+                // below decides. Its handle's history must not be reused when the
+                // base pass comes back (another mode), so it restarts then.
+                if (fv_only) { final_pass_ok = true; s.fov_base_reset = true; }
+                // LR113: the 2nd NR handle runs the REGION at x2 + foveation; when the
+                // whole-picture second pass comes back, its history restarts once.
+                if (fv_two) s.fov_p2_reset = true;
                 // NB1: NR's own time, apart from the rebuild, Color Strength and the rest.
-                if (nr_on && s.gb_heap != nullptr)
+                // LR112: with FovNR=4 written after the region pass instead (that IS the NR).
+                if (nr_run && !fv_only && s.gb_heap != nullptr)   // NE1: a reused frame has no NR time to report
                 { s.nl->EndQuery(s.gb_heap, D3D12_QUERY_TYPE_TIMESTAMP, 5); s.gb_x_marked |= 1u; }
                 // ---- NO1: neural stage OFF - the game's own frame goes through ----
                 //
@@ -32090,6 +32611,56 @@ void stream_poll()
                                          "differ in format, so the picture holds the last neural frame.");
                     }
                 }
+                // ---- NE1: a reused frame - the kept neural frame, warped ----
+                //
+                // Nothing of NR, SR, the rebuild or foveation was recorded above
+                // (nr_run is false). The warp writes the same texture the neural
+                // passes would have, so everything below - nr_final, Color
+                // Strength, the liveness sample, frame generation, the HUD - runs
+                // as on any frame. If the warp cannot run after all, the game's
+                // own frame goes through (the NO1 copy) rather than an unwritten
+                // texture; the next frame is neural.
+                if (ne_reuse)
+                {
+                    mgpu::nrreuse::warp_in wi;
+                    const float sgn = s.fg_invert ? -1.0f : 1.0f;
+                    wi.dev = s.ndev_b; wi.cl = s.nl; wi.q = s.nq;
+                    wi.fence = s.nf; wi.fence_value = s.nf_value + 1ull;   // the Signal after this list
+                    wi.parity = ii;
+                    wi.out = ne_target;
+                    wi.cur = s.tex_in[ii];
+                    wi.mv = s.tex_mvec_r[ii]; wi.mv_fmt = (DXGI_FORMAT)s.mvec_format;
+                    wi.mv_w = s.mvec_w; wi.mv_h = s.mvec_h;
+                    wi.mv_sx = sgn * s.mvec_scale_x * mv_el_nr; wi.mv_sy = sgn * s.mvec_scale_y * mv_el_nr;
+                    if (s.depth_mode != 0 && s.tex_depth[ii] != nullptr && fr_depth)
+                    {
+                        wi.depth = s.tex_depth[ii];
+                        wi.d_inverted = s.depth_inverted;
+                    }
+                    if (mgpu::nrreuse::warp(wi))
+                    {
+                        final_pass_ok = true;
+                        ne_warp_ok = true;
+                    }
+                    else
+                    {
+                        mgpu::nrreuse::ask_fresh();
+                        if (ne_target != nullptr && s.tex_in[ii] != nullptr &&
+                            ne_target->GetDesc().Format == s.tex_in[ii]->GetDesc().Format)
+                        {
+                            barrier(s.nl, s.tex_in[ii], D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                                    D3D12_RESOURCE_STATE_COPY_SOURCE);
+                            barrier(s.nl, ne_target, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                    D3D12_RESOURCE_STATE_COPY_DEST);
+                            s.nl->CopyResource(ne_target, s.tex_in[ii]);
+                            barrier(s.nl, ne_target, D3D12_RESOURCE_STATE_COPY_DEST,
+                                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                            barrier(s.nl, s.tex_in[ii], D3D12_RESOURCE_STATE_COPY_SOURCE,
+                                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                            final_pass_ok = true;
+                        }
+                    }
+                }
                 // P6.4: `passes` can change between frames now, so the final
                 // texture is recomputed here rather than fixed at arm time.
                 //
@@ -32122,7 +32693,7 @@ void stream_poll()
                 // doing it here: SR is upscaling a TONE-MAPPED image, which
                 // costs it headroom above white. It is a trade, not a free win.
                 // RS1: residual reconstruction instead of DLSS SR when chosen.
-                const bool rs_on = nr_on && s.sr_ready && final_pass_ok && s.rs_pso != nullptr &&
+                const bool rs_on = nr_run && s.sr_ready && final_pass_ok && s.rs_pso != nullptr &&
                                    g_rs_recon.load(std::memory_order_relaxed) == 1;
                 // ---- FV1/FV2/FV4: foveation - a rectangle again, at full resolution ----
                 //
@@ -32135,8 +32706,8 @@ void stream_poll()
                 // look in the centre over a one-pass backdrop. Every key
                 // touched here is set again by the base pass next frame.
                 UINT fx0 = 0, fy0 = 0, fx1 = 0, fy1 = 0;
-                const bool fov_on  = rs_on && fv_plan && fv_mode != 3;   // evaluated now
-                const bool fov2_on = rs_on && fv_plan && fv_mode == 3 && s.tex_pong != nullptr;   // inside the rebuild
+                const bool fov_on  = rs_on && fv_plan && fv_mode != 3 && fv_mode != 4;   // FovNR 1/2 (LR114: mode 4 runs below)
+                const bool fov2_on = rs_on && fv_plan && fv_mode == 3 && s.tex_pong != nullptr;   // FovNR 3, inside the rebuild
                 auto run_centre = [&](ID3D12Resource *csrc, float inten)
                 {
                     const UINT cw = pcw, chh = pch, cx = pcx, cy = pcy;
@@ -32147,6 +32718,38 @@ void stream_poll()
                     s.fov_rect[0] = cx; s.fov_rect[1] = cy; s.fov_rect[2] = cx + cw; s.fov_rect[3] = cy + chh;
                     s.fov_src_mode = fv_mode;
 
+                    // LR114 (fixes LR112): region only - no base pass ran this frame, and
+                    // the vectors, their scale and the depth are set BY the base pass.
+                    // Without this the region got the previous neural frame's bindings
+                    // (possibly the other buffer of the pair). Same rules as the base.
+                    if (fv_only)
+                    {
+                        if (s.mvec_mode == 3 && s.tex_mvec_r[ii] != nullptr && s.mvec_bytes2 != 0 && fr_mvec)
+                        {
+                            s.nr_params->Set("DLSSNR.MVec", s.tex_mvec_r[ii]);
+                            mgpu::calibrator::override_scale(s.mvec_scale_x, s.mvec_scale_y);
+                            s.nr_params->Set("DLSSNR.MVecScaleX", s.mvec_scale_x * mv_el_nr);
+                            s.nr_params->Set("DLSSNR.MVecScaleY", s.mvec_scale_y * mv_el_nr);
+                            mgpu::calibrator::apply_jitter_offset(s.nr_params, s.mvec_scale_x, s.mvec_scale_y);
+                        }
+                        else if (s.mvec_mode == 3)
+                            s.nr_params->Set("DLSSNR.MVec", (ID3D12Resource *)nullptr);
+                        else if (s.mvec_mode != 0 && s.tex_mvec != nullptr)
+                        {
+                            s.nr_params->Set("DLSSNR.MVec", s.tex_mvec);
+                            mgpu::calibrator::override_scale(s.mvec_scale_x, s.mvec_scale_y);
+                            s.nr_params->Set("DLSSNR.MVecScaleX", s.mvec_scale_x);
+                            s.nr_params->Set("DLSSNR.MVecScaleY", s.mvec_scale_y);
+                            mgpu::calibrator::apply_jitter_offset(s.nr_params, s.mvec_scale_x, s.mvec_scale_y);
+                        }
+                        if (s.depth_mode == 1 && s.tex_depth[ii] != nullptr && fr_depth)
+                        {
+                            s.nr_params->Set("DLSSNR.Depth", s.tex_depth[ii]);
+                            s.nr_params->Set("DLSSNR.DepthInverted", (unsigned int)s.depth_inverted);
+                        }
+                        else
+                            s.nr_params->Set("DLSSNR.Depth", (ID3D12Resource *)nullptr);
+                    }
                     s.nr_params->Set("DLSSNR.Color", csrc);
                     s.nr_params->Set("DLSSNR.Output", s.fov_out);
                     s.nr_params->Set("DLSSNR.ColorSubrectBaseX", (unsigned int)cx);
@@ -32179,7 +32782,11 @@ void stream_poll()
                         sub("Depth", s.depth_w, s.depth_h);
                     s.nr_params->Set("DLSSNR.Intensity", inten);
                     s.nr_params->Set("DLSSNR.Reset", rst);
+                    if (fv_only && rst != 0u) tc_nr_reset = true;   // LR112: TC1 - the region is this frame's NR
+                    // LR112: the region pass's own GPU time (every mode), logged as FV6.
+                    if (s.fv_qh != nullptr) { s.nl->EndQuery(s.fv_qh, D3D12_QUERY_TYPE_TIMESTAMP, 0); }
                     const NVSDK_NGX_Result fer = s.nr_eval(s.nl, s.nr_handle[1], s.nr_params, nullptr);
+                    if (s.fv_qh != nullptr) { s.nl->EndQuery(s.fv_qh, D3D12_QUERY_TYPE_TIMESTAMP, 1); s.fv_marked = true; s.fv_rec_mode = fv_n2 ? 5 : fv_mode; }
                     if (fer == NVSDK_NGX_Result_Success)
                     {
                         s.fov_first = false;
@@ -32193,6 +32800,21 @@ void stream_poll()
                     {
                         if (!s.fov_said || s.nr_fails < 3) {
                             char fl[300];
+                            if (fv_n2)    // LR114: native x2
+                                snprintf(fl, sizeof fl, "[MGPU][FV5] foveation, 2ND PASS ON THE REGION at native resolution (x2, Custom "
+                                         "scale off): %s %ux%u at %u,%u, %.1f%% of the %ux%u picture - pass 1 the whole picture, "
+                                         "pass 2 only this region, blended with a %d%% soft edge, intensity %.2f (pass 2's): 0x%08X.",
+                                         mgpu::fov::is_band(fv_mode, g_fov_shape.load()) ? "band" : "centre box", cw, chh, cx, cy,
+                                         (double)g_fov_cov.load() / 10.0, s.width, s.height, g_fov_ofeather.load(),
+                                         (double)inten, (unsigned)fer);
+                            else if (fv_only)   // LR112
+                                snprintf(fl, sizeof fl, "[MGPU][FV5] foveation REGION ONLY at native resolution (x1, Custom scale off): "
+                                         "%s %ux%u at %u,%u, %.1f%% of the %ux%u picture; outside it the game's own picture, "
+                                         "soft edge %d%%, intensity %.2f: 0x%08X.",
+                                         mgpu::fov::is_band(fv_mode, g_fov_shape.load()) ? "band" : "centre box", cw, chh, cx, cy,
+                                         (double)g_fov_cov.load() / 10.0, s.width, s.height, g_fov_ofeather.load(),
+                                         (double)inten, (unsigned)fer);
+                            else
                             snprintf(fl, sizeof fl, "[MGPU][FV%d] foveation (mode %d): %s %ux%u at %u,%u full resolution "
                                      "over %ux%u (%u%%, base rows %u), feather %d%%, intensity %.2f: 0x%08X.", fv_mode == 3 ? 4 : fv_mode, fv_mode,
                                      fv_mode == 2 ? "band" : fv_mode == 3 ? "centre, 2nd pass over the 1x picture" : "centre",
@@ -32201,16 +32823,198 @@ void stream_poll()
                                      base_h ? base_h : s.sr_h, g_fov_feather.load(), (double)inten, (unsigned)fer);
                             mgpu::diag::info(fl);
                         }
-                        if (fer != NVSDK_NGX_Result_Success) ++s.nr_fails;
+                        if (fer != NVSDK_NGX_Result_Success) { ++s.nr_fails; ne_stage_fail = true; }   // LR108
                         s.fov_said = true;
                     }
                 };
                 if (fov_on) run_centre(s.tex_in[ii], s.intensity[0]);
-                else if (!fov2_on) s.fov_first = true;
+                else if (!fov2_on && !fv_only && !fv_n2 && !fv_r2s) s.fov_first = true;
+                // ---- LR114: foveation at native resolution (Custom scale off) ----
+                // The blend: the rebuild shader in mode 3 (no NR change from a
+                // reduced pass) with the region from fov_out, soft-edged.
+                auto native_blend = [&](ID3D12Resource *orig, ID3D12Resource *dst)
+                {
+                    ID3D12DescriptorHeap *nh[1] = { s.ds_heap };
+                    const bool fb = fx1 > fx0;
+                    D3D12_CPU_DESCRIPTOR_HANDLE ch = s.ds_heap->GetCPUDescriptorHandleForHeapStart();
+                    ch.ptr += (SIZE_T)(ii * 15u + 4u) * s.ds_inc;
+                    D3D12_SHADER_RESOURCE_VIEW_DESC sv{};
+                    sv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+                    sv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+                    sv.Texture2D.MipLevels = 1;
+                    ID3D12Resource *srvs[4] = { orig, orig, orig, fb ? s.fov_out : orig };   // t1/t2 are not read in mode 3
+                    for (unsigned k = 0; k < 4u; ++k)
+                    {
+                        sv.Format = srvs[k]->GetDesc().Format;
+                        s.ndev_b->CreateShaderResourceView(srvs[k], &sv, ch);
+                        ch.ptr += s.ds_inc;
+                    }
+                    D3D12_UNORDERED_ACCESS_VIEW_DESC uv{};
+                    uv.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+                    uv.Format = dst->GetDesc().Format;
+                    s.ndev_b->CreateUnorderedAccessView(dst, nullptr, &uv, ch);
+                    s.nl->SetDescriptorHeaps(1, nh);
+                    s.nl->SetComputeRootSignature(s.rs_rs);
+                    s.nl->SetPipelineState(s.rs_pso);
+                    D3D12_GPU_DESCRIPTOR_HANDLE gh2 = s.ds_heap->GetGPUDescriptorHandleForHeapStart();
+                    gh2.ptr += (UINT64)(ii * 15u + 4u) * s.ds_inc;
+                    s.nl->SetComputeRootDescriptorTable(0, gh2);
+                    float feather = 1.0f;
+                    if (fb)
+                    {
+                        const UINT mn = ((fx1 - fx0) < (fy1 - fy0)) ? (fx1 - fx0) : (fy1 - fy0);
+                        feather = (float)mn * 0.5f * (float)g_fov_ofeather.load(std::memory_order_relaxed) / 100.0f;
+                    }
+                    UINT fbits; memcpy(&fbits, &feather, 4);
+                    const UINT rc[10] = { s.width, s.height, s.width, s.height,
+                                          fb ? fx0 : 0u, fb ? fy0 : 0u, fb ? fx1 : 0u, fb ? fy1 : 0u, 3u, fbits };
+                    s.nl->SetComputeRoot32BitConstants(1, 10, rc, 0);
+                    s.nl->Dispatch((s.width + 7u) / 8u, (s.height + 7u) / 8u, 1u);
+                    D3D12_RESOURCE_BARRIER ub{};
+                    ub.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+                    ub.UAV.pResource = dst;
+                    s.nl->ResourceBarrier(1, &ub);
+                    if (fb) barrier(s.nl, s.fov_out, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                };
+                if (fv_only && s.tex_out != nullptr)   // native x1: the region over the game's own frame
+                {
+                    run_centre(s.tex_in[ii], s.intensity[0]);
+                    native_blend(s.tex_in[ii], s.tex_out);
+                }
+                // NB1 (LR112): region only - NR alone is the region pass.
+                if (fv_only && s.gb_heap != nullptr)
+                { s.nl->EndQuery(s.gb_heap, D3D12_QUERY_TYPE_TIMESTAMP, 5); s.gb_x_marked |= 1u; }
+                // LR114: native x2 - pass 1 wrote tex_out (whole picture); the region
+                // gets pass 2 over it, and the result goes to tex_pong (what x2 shows).
+                if (fv_n2 && final_pass_ok && s.tex_out != nullptr && s.tex_pong != nullptr)
+                {
+                    barrier(s.nl, s.tex_out, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                    run_centre(s.tex_out, s.intensity[1]);
+                    native_blend(s.tex_out, s.tex_pong);
+                    barrier(s.nl, s.tex_out, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                            D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                }
+                // ---- LR114: scaled x2 - pass 2 on the region of the SCALED picture ----
+                // Pass 1 wrote the whole scaled picture into sr_nrout. Pass 2 (the
+                // 2nd NR feature) reads its region (+ margin) and writes sr_p2; the
+                // mix shader then writes sr_mix = pass 1, with pass 2 blended in
+                // inside the region (soft edge), and the rebuild reads sr_mix.
+                bool use_mix = false;
+                if (fv_r2s && rs_on && rsw != 0u && rsh != 0u && s.dr_w != 0u && s.dr_h != 0u)
+                {
+                    barrier(s.nl, s.sr_nrout, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                    s.nr_params->Set("DLSSNR.Color", s.sr_nrout);
+                    s.nr_params->Set("DLSSNR.Output", s.sr_p2);
+                    s.nr_params->Set("DLSSNR.ColorSubrectBaseX", (unsigned int)rsx);
+                    s.nr_params->Set("DLSSNR.ColorSubrectBaseY", (unsigned int)rsy);
+                    s.nr_params->Set("DLSSNR.ColorSubrectWidth",  (unsigned int)rsw);
+                    s.nr_params->Set("DLSSNR.ColorSubrectHeight", (unsigned int)rsh);
+                    s.nr_params->Set("DLSSNR.OutputSubrectBaseX", (unsigned int)rsx);
+                    s.nr_params->Set("DLSSNR.OutputSubrectBaseY", (unsigned int)rsy);
+                    s.nr_params->Set("DLSSNR.OutputSubrectWidth",  (unsigned int)rsw);
+                    s.nr_params->Set("DLSSNR.OutputSubrectHeight", (unsigned int)rsh);
+                    auto sub2 = [&](const char *kb, UINT bw, UINT bh)
+                    {
+                        char k[64];
+                        snprintf(k, sizeof k, "DLSSNR.%sSubrectBaseX", kb);
+                        s.nr_params->Set(k, (unsigned int)((unsigned long long)rsx * bw / s.dr_w));
+                        snprintf(k, sizeof k, "DLSSNR.%sSubrectBaseY", kb);
+                        s.nr_params->Set(k, (unsigned int)((unsigned long long)rsy * bh / s.dr_h));
+                        snprintf(k, sizeof k, "DLSSNR.%sSubrectWidth", kb);
+                        s.nr_params->Set(k, (unsigned int)((unsigned long long)rsw * bw / s.dr_w));
+                        snprintf(k, sizeof k, "DLSSNR.%sSubrectHeight", kb);
+                        s.nr_params->Set(k, (unsigned int)((unsigned long long)rsh * bh / s.dr_h));
+                    };
+                    if (s.mvec_mode == 3 && s.tex_mvec_r[ii] != nullptr && s.mvec_bytes2 != 0 && fr_mvec)
+                        sub2("MVec", s.mvec_w, s.mvec_h);
+                    else if (s.mvec_mode != 0 && s.mvec_mode != 3 && s.tex_mvec != nullptr)
+                        sub2("MVec", s.width, s.height);
+                    if (s.depth_mode == 1 && s.tex_depth[ii] != nullptr && fr_depth)
+                        sub2("Depth", s.depth_w, s.depth_h);
+                    s.nr_params->Set("DLSSNR.Intensity", s.intensity[1]);
+                    const unsigned rst2 = s.fov_first ? 1u : 0u;
+                    s.nr_params->Set("DLSSNR.Reset", rst2);
+                    if (s.fv_qh != nullptr) s.nl->EndQuery(s.fv_qh, D3D12_QUERY_TYPE_TIMESTAMP, 0);
+                    const NVSDK_NGX_Result er2 = s.nr_eval(s.nl, s.nr_handle[1], s.nr_params, nullptr);
+                    if (s.fv_qh != nullptr) { s.nl->EndQuery(s.fv_qh, D3D12_QUERY_TYPE_TIMESTAMP, 1); s.fv_marked = true; s.fv_rec_mode = 5; }
+                    barrier(s.nl, s.sr_nrout, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                            D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                    if (er2 == NVSDK_NGX_Result_Success)
+                    {
+                        s.fov_first = false;
+                        barrier(s.nl, s.sr_p2, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                        barrier(s.nl, s.sr_nrout, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                        ID3D12DescriptorHeap *mh[1] = { s.ds_heap };
+                        D3D12_CPU_DESCRIPTOR_HANDLE mc = s.ds_heap->GetCPUDescriptorHandleForHeapStart();
+                        mc.ptr += (SIZE_T)(ii * 15u + 9u) * s.ds_inc;   // the FovNR=3 rebuild's block, idle here
+                        D3D12_SHADER_RESOURCE_VIEW_DESC sv{};
+                        sv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+                        sv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+                        sv.Texture2D.MipLevels = 1;
+                        ID3D12Resource *ms[2] = { s.sr_nrout, s.sr_p2 };
+                        for (unsigned k = 0; k < 2u; ++k)
+                        {
+                            sv.Format = ms[k]->GetDesc().Format;
+                            s.ndev_b->CreateShaderResourceView(ms[k], &sv, mc);
+                            mc.ptr += s.ds_inc;
+                        }
+                        D3D12_UNORDERED_ACCESS_VIEW_DESC uv{};
+                        uv.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+                        uv.Format = s.sr_mix->GetDesc().Format;
+                        s.ndev_b->CreateUnorderedAccessView(s.sr_mix, nullptr, &uv, mc);
+                        s.nl->SetDescriptorHeaps(1, mh);
+                        s.nl->SetComputeRootSignature(s.rb_rs);
+                        s.nl->SetPipelineState(s.rb_pso);
+                        D3D12_GPU_DESCRIPTOR_HANDLE mg = s.ds_heap->GetGPUDescriptorHandleForHeapStart();
+                        mg.ptr += (UINT64)(ii * 15u + 9u) * s.ds_inc;
+                        s.nl->SetComputeRootDescriptorTable(0, mg);
+                        const UINT mmn = ((mex1 - mex0) < (mey1 - mey0)) ? (mex1 - mex0) : (mey1 - mey0);
+                        const float mf = (float)mmn * 0.5f * (float)g_fov_ofeather.load(std::memory_order_relaxed) / 100.0f;
+                        UINT mfb; memcpy(&mfb, &mf, 4);
+                        const UINT mk8[8] = { mex0, mey0, mex1, mey1, s.dr_w, s.dr_h, mfb, 0u };
+                        s.nl->SetComputeRoot32BitConstants(1, 8, mk8, 0);
+                        s.nl->Dispatch((s.dr_w + 7u) / 8u, (s.dr_h + 7u) / 8u, 1u);
+                        D3D12_RESOURCE_BARRIER mub{};
+                        mub.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+                        mub.UAV.pResource = s.sr_mix;
+                        s.nl->ResourceBarrier(1, &mub);
+                        barrier(s.nl, s.sr_nrout, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                                D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                        barrier(s.nl, s.sr_p2, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                                D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                        use_mix = true;
+                    }
+                    else
+                    {
+                        s.fov_first = true;
+                        ++s.nr_fails; ne_stage_fail = true;   // LR108: not a frame to reuse
+                    }
+                    if (!s.fov_said || er2 != NVSDK_NGX_Result_Success)
+                    {
+                        s.fov_said = true;
+                        char fl[400];
+                        snprintf(fl, sizeof fl, "[MGPU][FV5] foveation, 2ND PASS ON THE REGION at the Resolution scale (x2): "
+                                 "%s %ux%u at %u,%u (%.1f%% of the picture) - pass 1 the whole scaled picture %ux%u, pass 2 "
+                                 "its region %ux%u at %u,%u (incl. margin), mixed with a %d%% soft edge, intensity %.2f "
+                                 "(pass 2's): 0x%08X.",
+                                 mgpu::fov::is_band(fv_mode, g_fov_shape.load()) ? "band" : "centre box", pcw, pch, pcx, pcy,
+                                 (double)g_fov_cov.load() / 10.0, s.dr_w, s.dr_h, rsw, rsh, rsx, rsy,
+                                 g_fov_ofeather.load(), (double)s.intensity[1], (unsigned)er2);
+                        mgpu::diag::info(fl);
+                    }
+                }
                 if (rs_on)
                 {
                     barrier(s.nl, s.sr_nrout, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                             D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                    if (use_mix)   // LR114: the rebuild reads passes 1 + 2 mixed
+                        barrier(s.nl, s.sr_mix, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
                     ID3D12DescriptorHeap *rheaps[1] = { s.ds_heap };
                     // One rebuild dispatch. `blk` picks its own 5 descriptors
                     // (FV4 records two dispatches in one list, and a descriptor
@@ -32224,8 +33028,8 @@ void stream_poll()
                         sv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
                         sv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
                         sv.Texture2D.MipLevels = 1;
-                        ID3D12Resource *srvs[4] = { s.tex_in[ii], s.sr_color[ii], s.sr_nrout,
-                                                    fb ? s.fov_out : s.tex_in[ii] };   // FV1: t3
+                        ID3D12Resource *srvs[4] = { s.tex_in[ii], s.sr_color[ii], use_mix ? s.sr_mix : s.sr_nrout,
+                                                    fb ? s.fov_out : s.tex_in[ii] };   // FV1: t3; LR114: t2 = the mix
                         for (unsigned k = 0; k < 4u; ++k)
                         {
                             sv.Format = srvs[k]->GetDesc().Format;
@@ -32246,15 +33050,26 @@ void stream_poll()
                         // FV1: feather in pixels, from % of the rectangle's smaller half-size.
                         float feather = 1.0f;
                         UINT r0 = 0, r1 = 0, r2 = 0, r3 = 0;
-                        if (fb)
+                        const bool mk = fv_rsc && pcw != 0u && pch != 0u;   // LR114: NR's change inside the region only
+                        if (mk)
+                        {
+                            const UINT mn = pcw < pch ? pcw : pch;
+                            feather = (float)mn * 0.5f * (float)g_fov_ofeather.load(std::memory_order_relaxed) / 100.0f;
+                            r0 = pcx; r1 = pcy; r2 = pcx + pcw; r3 = pcy + pch;
+                        }
+                        else if (fb)
                         {
                             const UINT mn = ((fx1 - fx0) < (fy1 - fy0)) ? (fx1 - fx0) : (fy1 - fy0);
-                            feather = (float)mn * 0.5f * (float)g_fov_feather.load(std::memory_order_relaxed) / 100.0f;
+                            const int fpct = fv_mode == 4 ? g_fov_ofeather.load(std::memory_order_relaxed)   // LR112/LR113
+                                                     : g_fov_feather.load(std::memory_order_relaxed);
+                            feather = (float)mn * 0.5f * (float)fpct / 100.0f;
                             r0 = fx0; r1 = fy0; r2 = fx1; r3 = fy1;
                         }
                         UINT fbits; memcpy(&fbits, &feather, 4);
+                        // LR112: mode 3 = no NR change outside the region (FovNR=4) -
+                        // the reduced textures are bound but not read.
                         const UINT rc[10] = { s.width, s.height, s.dr_w, s.dr_h, r0, r1, r2, r3,
-                                              (UINT)g_rs_up.load(std::memory_order_relaxed), fbits };
+                                              fv_only ? 3u : ((UINT)g_rs_up.load(std::memory_order_relaxed) | (mk ? 4u : 0u)), fbits };   // LR114: +4 = masked
                         s.nl->SetComputeRoot32BitConstants(1, 10, rc, 0);
                         s.nl->Dispatch((s.width + 7u) / 8u, (s.height + 7u) / 8u, 1u);
                         D3D12_RESOURCE_BARRIER ub{};
@@ -32279,6 +33094,9 @@ void stream_poll()
                         rs_dispatch(4u, s.tex_out, true);
                     barrier(s.nl, s.sr_nrout, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
                             D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                    if (use_mix)
+                        barrier(s.nl, s.sr_mix, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                                D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
                     if (fx1 > fx0)   // FV1: back to the state every UAV ends a list in
                         barrier(s.nl, s.fov_out, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
                                 D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
@@ -32293,7 +33111,7 @@ void stream_poll()
                         mgpu::diag::info(rl2);
                     }
                 }
-                else if (nr_on && s.sr_ready && final_pass_ok)
+                else if (nr_run && s.sr_ready && final_pass_ok)
                 {
                     barrier(s.nl, s.sr_nrout, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                             D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
@@ -32324,9 +33142,9 @@ void stream_poll()
                     // while the camera moved, nothing while it stood still.
                     // A consumer that keeps up multiplies by 1.0, unchanged.
                     s.sr_params->Set(NVSDK_NGX_Parameter_MV_Scale_X,
-                                     s.mvec_scale_x * s.sr_mv_fix_x * mv_el);
+                                     s.mvec_scale_x * s.sr_mv_fix_x * mv_el_nr);   // NE1
                     s.sr_params->Set(NVSDK_NGX_Parameter_MV_Scale_Y,
-                                     s.mvec_scale_y * s.sr_mv_fix_y * mv_el);
+                                     s.mvec_scale_y * s.sr_mv_fix_y * mv_el_nr);
                     // JITTER IS ZERO, AND THAT IS CORRECT HERE - but read the
                     // consequence. The frame we hand SR has already been
                     // resolved by the GAME'S DLSS and tone mapped; it carries
@@ -32348,7 +33166,7 @@ void stream_poll()
                     // load), not motion a linear scale can describe - drop the
                     // history instead of reprojecting it that far.
                     s.sr_params->Set(NVSDK_NGX_Parameter_Reset,
-                                     (s.sr_first || mv_el >= 8.0f) ? 1u : 0u);
+                                     (s.sr_first || mv_el_nr >= 8.0f) ? 1u : 0u);
                     s.sr_params->Set(NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Width,
                                      (unsigned int)s.dr_w);   // DR1
                     s.sr_params->Set(NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Height,
@@ -32362,6 +33180,7 @@ void stream_poll()
                     ++s.sr_evals;
                     if (sres != NVSDK_NGX_Result_Success)
                     {
+                        ne_stage_fail = true;   // LR108: not a frame to reuse
                         ++s.sr_fails;
                         if (s.sr_fails <= 3)
                         {
@@ -32386,12 +33205,25 @@ void stream_poll()
                     // for P6.4 backlog frames that were consumed without NR.
                     g_hud_nr_ok_count.fetch_add(1, std::memory_order_relaxed);
                     g_lat_cap_qpc.store(s.cur_cap_qpc, std::memory_order_relaxed);   // BM1
+                    g_ne_kind.store(ne_n > 1 ? (ne_reuse ? 2 : 1) : 0, std::memory_order_relaxed);   // LR109 NE2
+                    g_ne_t0.store((unsigned long long)ne_t0q.QuadPart, std::memory_order_relaxed);    // LR116
                     // C2-SR writes the display-extent result into tex_out
                     // whatever the pass parity did at R, so the presenter takes
                     // tex_out directly rather than the ping-pong winner.
                     s.nr_final = s.sr_ready
                                    ? s.tex_out
                                    : ((s.passes % 2u == 1u) ? s.tex_out : s.tex_pong);
+                    // NE1: a neural frame (not a reused one) is kept for the
+                    // frames after it - before Color Strength, which every
+                    // shown frame gets once.
+                    if (ne_n > 1 && nr_run && !ne_stage_fail && !s.profile && s.present_mode == 0)
+                    {
+                        mgpu::nrreuse::keep_in ki;
+                        ki.dev = s.ndev_b; ki.cl = s.nl; ki.out = s.nr_final;
+                        if (s.depth_mode != 0 && s.tex_depth[ii] != nullptr && fr_depth) ki.depth = s.tex_depth[ii];
+                        ki.game_frame = gnow;
+                        ne_kept = mgpu::nrreuse::keep(ki);
+                    }
                 }
                 else
                 {
@@ -32408,6 +33240,21 @@ void stream_poll()
                     }
                 }
 
+                // NE1 (LR108): the reuse controller learns how this frame went -
+                // after NR, DLSS SR and the rebuild, so a failure anywhere in the
+                // neural path means "nothing to reuse, next frame neural".
+                if (ne_n > 1)
+                {
+                    if (ne_reuse) s.ne.reused_frame(ne_warp_ok);
+                    else if (nr_run)
+                    {
+                        const bool ne_ok = final_pass_ok && !ne_stage_fail;
+                        s.ne.neural(ne_ok, ne_ok && ne_kept, gnow);
+                        if (!ne_ok) mgpu::nrreuse::drop();
+                    }
+                    else s.ne.skipped();
+                }
+
                 // CS1: Color Strength, on the final output before anything
                 // reads it (liveness sample, frame generation, HUD, present).
                 // 1.0 returns before any GPU work.
@@ -32422,6 +33269,10 @@ void stream_poll()
                 {
                     const bool tc_run = final_pass_ok && !s.profile && s.present_mode == 0 && s.nr_final != nullptr;
                     mgpu::tstab::frame_in ti;
+                    // NE1: a reused frame is not a new neural output - TC1 neither
+                    // sees it nor counts it as a gap; its history stays the last
+                    // NEURAL frame, mv_el_nr game frames back.
+                    if (!ne_reuse) {
                     if (tc_run && mgpu::tstab::mode() != 0)
                     {
                         const bool tc_mv = s.mvec_mode == 3 && s.tex_mvec_r[ii] != nullptr && s.mvec_bytes2 != 0 && fr_mvec;
@@ -32435,9 +33286,9 @@ void stream_poll()
                         {
                             ti.mv = s.tex_mvec_r[ii]; ti.mv_fmt = (DXGI_FORMAT)s.mvec_format;
                             ti.mv_w = s.mvec_w; ti.mv_h = s.mvec_h;
-                            ti.mv_sx = sgn * s.mvec_scale_x * mv_el; ti.mv_sy = sgn * s.mvec_scale_y * mv_el;
+                            ti.mv_sx = sgn * s.mvec_scale_x * mv_el_nr; ti.mv_sy = sgn * s.mvec_scale_y * mv_el_nr;
                         }
-                        ti.mv_el = mv_el;
+                        ti.mv_el = mv_el_nr;   // NE1: == mv_el at NrInterval 1
                         if (tc_dp)
                         {
                             ti.depth = s.tex_depth[ii]; ti.d_w = s.depth_w; ti.d_h = s.depth_h;
@@ -32446,6 +33297,7 @@ void stream_poll()
                         ti.nr_reset = tc_nr_reset;
                     }
                     mgpu::tstab::frame(tc_run, ti);
+                    }   // NE1
                 }
 
                 if (s.ts_ok) s.nl->EndQuery(s.tsheap, D3D12_QUERY_TYPE_TIMESTAMP, 3);
@@ -32581,6 +33433,10 @@ void stream_poll()
                     s.nl->ResolveQueryData(s.gb_heap, D3D12_QUERY_TYPE_TIMESTAMP, rg[i].first, rg[i].count,
                                            s.gb_read, rg[i].offset);
             }
+            if (s.ts_ok && run_nr && s.fv_qh != nullptr && s.fv_qread != nullptr && s.fv_marked)   // LR112 (FV6)
+                s.nl->ResolveQueryData(s.fv_qh, D3D12_QUERY_TYPE_TIMESTAMP, 0, 2, s.fv_qread, 0);
+            s.fv_was = s.ts_ok && run_nr && s.fv_marked && s.fv_qread != nullptr;
+            s.fv_was_mode = s.fv_rec_mode;
             s.gb_sr_was = s.gb_sr_marked;
             s.gb_u_was = s.gb_u_marked;
             s.gb_x_was = (s.ts_ok && run_nr) ? s.gb_x_marked : 0u;

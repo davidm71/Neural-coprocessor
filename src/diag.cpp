@@ -40,6 +40,11 @@ const char *const kRelease[] = {
     "[MGPU][BM2]",                         // LR102: input path record / save and its recording report (a few lines per use)
     "[MGPU][CP1]",                         // CP1: CPU profile (only when CpuProfile=1)
     "[MGPU][TC1]",                         // TC1: temporal stabilisation (only when TemporalStab is on)
+    "[MGPU][NE1]",                         // NE1 (LR107): neural on 1 of every N frames - only when NrInterval > 1
+    "[MGPU][FV5]",                         // FV5 (LR112): foveation region only (FovNR=4) - once, and on a failure
+    "[MGPU][FV6]",                         // FV6 (LR112): NR cost per neural frame incl. the foveated region (PerfLog=1)
+    "[MGPU][FV7]",                         // FV7 (LR114): native foveation available, or the mix pass missing
+    "[MGPU][NE2]",                         // NE2 (LR109): reused-frame hold for even timing - only when NrInterval > 1
     "[MGPU][PO1]",                         // PO1: panel shown by itself, opened/closed
     "[MGPU][PO3]",                         // PO3 (IN87): pointer put back when the panel closes
     "[MGPU][GS1]",                         // GPU safety (SF1, IN70): a GPU error path took the safe branch

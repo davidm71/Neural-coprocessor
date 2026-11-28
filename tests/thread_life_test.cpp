@@ -79,6 +79,7 @@ static void test_rules()
     CHECK(!consistent(state::running, false));
     CHECK(consistent(state::stopping, false));
     CHECK(!consistent(state::stopping, true));
+    CHECK(who_stops(true) == stopper::self && who_stops(false) == stopper::owner);   // LR111
 }
 
 // ------------------------------------------------- A. FG present thread ----
@@ -93,9 +94,15 @@ state life = state::idle;
 
 std::atomic<int> alive{0}, max_alive{0}, started_n{0}, refused{0};
 std::atomic<long> made{0}, consumed{0}, dropped{0};
+// LR111: the present thread asking to stop itself (job 2), and the owner's reaction
+std::atomic<std::thread::id> me{};
+std::atomic<bool> failed{false};
+std::atomic<int> self_asks{0}, owner_stops_after_ask{0};
+void stop_thread();
 
 void thread_main()
 {
+    me.store(std::this_thread::get_id());
     const int a = alive.fetch_add(1) + 1;
     int m = max_alive.load();
     while (a > m && !max_alive.compare_exchange_weak(m, a)) {}
@@ -104,15 +111,18 @@ void thread_main()
         std::unique_lock<std::mutex> lk(mx);
         cv.wait(lk, [] { return has || stop; });
         if (stop) break;               // a pending job is dropped by stop()
+        const int j = job;
         has = false;
         job = 0;
         consumed.fetch_add(1);
+        if (j == 2) { lk.unlock(); stop_thread(); }   // LR111: a stop from the present thread itself
     }
     alive.fetch_sub(1);
+    me.store(std::thread::id{});
 }
 
 // Mirrors fg_handoff from "std::unique_lock<std::mutex> lk(g_fgp_mx);" on.
-bool handoff()
+bool handoff(int kind = 1)
 {
     made.fetch_add(1);
     std::unique_lock<std::mutex> lk(mx);
@@ -127,7 +137,7 @@ bool handoff()
         started_n.fetch_add(1);
     }
     if (has) dropped.fetch_add(1);     // the older pending job is dropped, newest kept
-    job = 1;
+    job = kind;
     has = true;
     lk.unlock();
     cv.notify_one();
@@ -140,6 +150,14 @@ std::mutex stop_mx;
 std::atomic<int> tail_overlaps{0};
 void stop_thread()
 {
+    // LR111 (fg_present_stop): on the present thread, before any lock - only ask.
+    if (who_stops(me.load() == std::this_thread::get_id()) == stopper::self)
+    {
+        { std::lock_guard<std::mutex> lk(mx); stop = true; }
+        failed.store(true);
+        self_asks.fetch_add(1);
+        return;
+    }
     std::lock_guard<std::mutex> owner(stop_mx);
     std::thread *t = nullptr;
     {
@@ -154,7 +172,7 @@ void stop_thread()
     if (t != nullptr)
     {
         if (t->joinable() && t->get_id() != std::this_thread::get_id()) { t->join(); joined = true; }
-        else if (t->joinable()) t->detach();
+        else if (t->joinable()) { t->detach(); delete t; return; }   // unreachable: slot stays stopping, no tail
         else joined = true;
         delete t;
     }
@@ -162,6 +180,7 @@ void stop_thread()
         std::lock_guard<std::mutex> lk(mx);
         if (has) { has = false; job = 0; dropped.fetch_add(1); }
     }
+    failed.store(false);   // the owner's stop ends the failed stream (g_fgp_failed reset)
     // the tail: shared FG state is reset here - no present thread may be alive
     if (alive.load() != 0) tail_overlaps.fetch_add(1);
     pause_us(5);
@@ -181,7 +200,8 @@ void run(int producers, int stoppers, int iters)
             while (!go.load()) {}
             for (int i = 0; i < iters; ++i)
             {
-                handoff();
+                handoff((i % 97) == 50 ? 2 : 1);   // LR111: now and then the present thread stops itself
+                if (failed.load()) { stop_thread(); owner_stops_after_ask.fetch_add(1); }   // the bridge sees the failure
                 if ((i & 7) == 0) pause_us(20);   // a frame's gap
                 else std::this_thread::yield();
             }
@@ -209,8 +229,12 @@ static void test_fg_stress()
     // every job handed over was presented or dropped exactly once
     CHECK(fg::made.load() == fg::consumed.load() + fg::dropped.load());
     CHECK(fg::started_n.load() >= 1);
-    std::printf("  FG model: %ld jobs, %ld presented, %ld dropped, %d refused during a stop, %d thread starts\n",
-                fg::made.load(), fg::consumed.load(), fg::dropped.load(), fg::refused.load(), fg::started_n.load());
+    CHECK(fg::self_asks.load() > 0);                 // LR111: it happened, and nothing deadlocked or overlapped
+    CHECK(fg::owner_stops_after_ask.load() > 0);
+    CHECK(!fg::failed.load());
+    std::printf("  FG model: %ld jobs, %ld presented, %ld dropped, %d refused during a stop, %d thread starts, %d self-stop requests\n",
+                fg::made.load(), fg::consumed.load(), fg::dropped.load(), fg::refused.load(), fg::started_n.load(),
+                fg::self_asks.load());
 
     // re-arm after a full stop: a new hand-over starts a fresh thread
     const int before = fg::started_n.load();

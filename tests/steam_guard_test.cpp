@@ -443,7 +443,19 @@ static void test_pg2_decide()
 {
     pg2_facts f{};
     f.scan_index = 1; f.unwind_found = true; f.unwind_agrees = true; f.regs_same = true; f.call_verified = true;
+    f.bytes = pg2_bytes::changed;
     CHECK(pg2_decide(f) == pg2_why::taken);
+    // LR111: every stack / unwind / call check passing is NOT enough - the cause must be a rewrite
+    { pg2_facts g = f; g.bytes = pg2_bytes::unchanged; CHECK(pg2_decide(g) == pg2_why::bytes_unchanged); }   // e.g. a freed swapchain
+    { pg2_facts g = f; g.bytes = pg2_bytes::unseen;    CHECK(pg2_decide(g) == pg2_why::bytes_unseen); }
+    {
+        const unsigned char a[32] = { 0x48, 0x89, 0x5c, 0x24, 0x10 }, b[32] = { 0xe9, 0x10, 0x20, 0x30, 0x40 };
+        unsigned char c[32]; for (int i = 0; i < 32; ++i) c[i] = a[i];
+        CHECK(pg2_compare(true, a, b, 32) == pg2_bytes::changed);
+        CHECK(pg2_compare(true, a, c, 32) == pg2_bytes::unchanged);
+        c[31] ^= 1; CHECK(pg2_compare(true, a, c, 32) == pg2_bytes::changed);   // one byte anywhere is enough
+        CHECK(pg2_compare(false, a, b, 32) == pg2_bytes::unseen);
+    }
     { pg2_facts g = f; g.scan_index = -1;       CHECK(pg2_decide(g) == pg2_why::no_return); }
     { pg2_facts g = f; g.unwind_found = false;  CHECK(pg2_decide(g) == pg2_why::unwind_none); }
     { pg2_facts g = f; g.unwind_agrees = false; CHECK(pg2_decide(g) == pg2_why::unwind_disagrees); }
@@ -453,7 +465,7 @@ static void test_pg2_decide()
     // the first failing condition is the one reported (scan before unwind before registers before call)
     { pg2_facts g{}; CHECK(pg2_decide(g) == pg2_why::no_return); }
     { pg2_facts g = f; g.unwind_agrees = false; g.regs_same = false; CHECK(pg2_decide(g) == pg2_why::unwind_disagrees); }
-    for (int w = 0; w <= 5; ++w) CHECK(pg2_text((pg2_why)w)[0] != '?');
+    for (int w = 0; w <= 7; ++w) CHECK(pg2_text((pg2_why)w)[0] != '?');
 
     // registers: only those the unwind read back are compared; the frame register is exempt
     bool rest[16] = {}; uint64_t then[16] = {}, now[16] = {};
